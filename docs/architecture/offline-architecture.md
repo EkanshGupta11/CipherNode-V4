@@ -1,25 +1,25 @@
 # Offline and air-gapped architecture
 
-Offline-first is a design target; air-gapped compatibility is **unverified and must not be claimed** until the release artifact passes the stated test.
+Offline-first remains a product goal. Air-gapped compatibility is unverified and must not be claimed until complete dependency closure and network-disabled acceptance pass for a declared deployment profile.
 
-## Modes
+## Hosted and self-hosted offline profiles
 
-- **Connected provisioning:** user may explicitly download installers, models, parser assets and optional engines from configured sources. Show source, version, checksum, license and storage requirement.
-- **Offline operation:** runtime uses only installed assets and local database/storage. Network is not required for core conversations, local models, local files and available local capabilities.
-- **Air-gapped deployment:** provisioning occurs through a controlled signed bundle/media process; machine has no route to public networks. This requires dependency closure, license review, update/revocation procedure and target-specific test evidence.
+Hosted central platform still needs network for browser access, tenant policy, pairing, central persistence and coordination. Device Node may remain connected to local model/files while the browser session is online. Whether it can continue autonomously through central disconnection is an unresolved synchronization and grant-lifetime decision.
+
+Self-hosted deployment places central platform and integrated CipherDB under organization control. Device Nodes make authenticated outbound connections to that deployment. Air-gapped self-hosting requires all binaries, models, updates, certificates, licenses, browser dependencies and admin tooling to be transferred through controlled offline media. Device Node local inference can remain local; cross-device and central persistence still require the self-hosted server network unless offline queue semantics are approved.
+
+## Offline state and synchronization
+
+No safe offline multi-user write/sync behavior has been approved. Provisional safe design: tenant membership and current policy must be checked online for shared writes; a Device Node may perform local-only inference under an unexpired, narrowly scoped grant; queueing central writes is disabled until conflict, replay, revocation, retention and encryption rules are defined. Offline operation cannot imply eventual consistency or merge behavior without tests. Open decisions are listed in data-flow and PD register.
 
 ## Dependency closure
 
-Release manifest must enumerate Tauri/WebView assumptions, Rust/Node build outputs, Python wheels, PostgreSQL and pgvector binaries, Ollama installer/runtime, model weights/tokenizers, embedding/speech/image assets, PDF/parser dependencies, fonts/codecs, GPU libraries and licenses. Optional heavyweight PyTorch/scientific packages are separate capability packs; core startup must not import them. Provide offline install and integrity verification without reaching registries. Do not silently fetch missing models or phone home.
+Inventory central platform/runtime, CipherDB and recovery tools, Device Node binaries for Windows/macOS/Linux, browser support matrix, Python/native assets, Ollama runtime, models/tokenizers, parser and media packs, certificates, fonts/codecs, optional GPU stacks, licenses, signing and update process. Heavy GPU/scientific packs remain optional. No silent fetch/phone-home. Verify hash/signature before install and disclose source/license/size.
 
-## Runtime behavior
+## Air-gap acceptance gate
 
-Provider registry starts with local adapters only. External adapters are absent/disabled until explicitly configured. Health state differentiates unavailable runtime, missing model, unsupported capability and blocked network. User can inspect downloads and initiate updates. Local model discovery may query configured Ollama endpoint; operation must remain useful if Ollama is stopped, with clear capability state.
+For each declared hosted/self-hosted topology and every claimed OS/browser/device profile: install from prepared media into clean environment; block all external egress; enroll two orgs and multiple users/devices; exercise browser login, role/tenant isolation, real local model workflow where topology allows, CipherDB transactions/recovery, files/knowledge/media selected for release, backup/restore, revoke and reboot; inspect network captures; verify no customer data egress; repeat after restart and update procedure. Record full versions, licenses, hardware, topology, logs and gaps. Hosted profile cannot itself be air-gapped unless customer operates the central service inside their isolated network.
 
-## Acceptance gate for an air-gap claim
+## Limitations and trade-offs
 
-On every declared OS/CPU profile (and GPU profile separately): install from prepared media into clean machine; disconnect or firewall all external traffic; verify checksums; start app/database/runtime; exercise chat, thread persistence, supported image/voice, ingestion, retrieval, backup/restore and selected execution paths; capture denied egress; verify no customer-data egress; reboot and repeat. Record versions, hardware, logs, test results, known gaps and license manifest. A feature unavailable without download should be marked unavailable, not simulated.
-
-## Trade-offs and limits
-
-Bundled weights and engines increase installer size and complicate license/security updates. Prefer user-selected local assets and capability packs. Local inference is not equivalent across devices: capability, speed and memory depend on model and hardware. Network-disabled test is necessary but not sufficient for secure air-gapping; deployment network topology and update custody also matter.
+Central control plane provides shared authorization and durable records but reduces availability when offline. Longer-lived device grants improve local continuity but increase revocation risk. Bundling models/engines increases storage and supply-chain responsibility. Device-local data and central data have distinct retention and backup policies. No air-gap or broad offline synchronization claim is made.

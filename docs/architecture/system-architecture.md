@@ -1,79 +1,60 @@
 # System architecture
 
-Status: Phase 0 proposal; no implementation exists. Target: a modular monolith with explicit subsystem ports and one deployable backend process, not a fleet of microservices.
+**Status:** proposed re-baseline, not implemented. Primary product is a multi-tenant web platform. The architecture is a modular monolith control plane plus cross-platform native Device Node clients and an integrated product-owned CipherDB engine.
 
-## Context and shape
+## System shape
 
 ```text
-React + TypeScript (Vite SPA) in Tauri 2 WebView
-        │ typed HTTPS/loopback API + event stream
+Browser (React + TypeScript; declared supported browser matrix)
+        │ HTTPS + authenticated versioned API/event stream
         ▼
-Python/FastAPI modular monolith
-  API → application use cases → domain modules → ports
-                       │ adapters
-          ┌────────────┼─────────────┐
-          ▼            ▼             ▼
- PostgreSQL        local artifact   Ollama/local engines
- cyber-ai +        store            (optional, configured)
- pgvector
+Central platform (Python/FastAPI modular monolith)
+  identity/tenants/workspaces • policy • conversations • orchestration
+  pairing/device registry • audit • jobs • application modules
+        │ trusted internal typed client
+        ▼
+CipherDB (integrated product-owned engine; no external DB fallback)
+
+Browser request → platform policy/router → authenticated outbound Device Node session
+                                     Device Node → local Ollama/models/files/GPU
+                                     Device Node → scoped OS capabilities (later)
 ```
 
-Tauri owns desktop lifecycle, narrowly scoped OS integrations and secure frontend capabilities. The Python service owns product rules, persistence and orchestration. React owns presentation and local interaction state. Database, runtime and OS capabilities are accessed through adapters, never directly from domain logic. A separate process for inference (Ollama) or database is an infrastructure dependency, not a CipherNode microservice.
+Browser is primary UI; no Tauri shell is assumed. Device Node is required for local capabilities and runs on Windows, macOS and Linux from the beginning of product scope. A separate desktop UI wrapper is optional and requires a separate decision. Platform-to-node control uses an authenticated outbound channel opened by the node; no arbitrary inbound remote-control ports. The central platform cannot enumerate arbitrary local paths, launch arbitrary shell commands or acquire broad desktop access.
 
-## Architectural rules
+## Modular monolith boundaries
 
-1. Modules own their tables/schema migrations and public application interfaces. Cross-module access uses declared interfaces/events, not peer-table writes.
-2. Domain code does not import FastAPI, Tauri, a model SDK, SQL driver, or platform automation library.
-3. Application use cases authenticate, authorize, establish a transaction/idempotency boundary, invoke domain services and emit typed events.
-4. External adapters are capability-negotiated, optional, configured, observable, and fail closed for sensitive operations.
-5. Durable jobs use persisted state, leases and checkpoints; in-process queues are wake-up optimizations only.
-6. API contracts are versioned and generated/validated from schemas. SSE or WebSocket selection is an implementation ADR; cancellation and replay semantics are mandatory either way.
-7. One user installation is the initial deployment unit. Organization tenancy, concurrent users and remote administration need product decisions before claiming support.
+One central platform application/deployment unit contains API/composition, identity and organization management, authorization, conversations, model routing, jobs/orchestration, files metadata, audit, policy and administration as bounded modules. CipherDB is a distinct owned engineering subsystem integrated into that deployment, not a third-party DB service. Isolated workers and Device Nodes are justified process boundaries for hostile code, platform access or local runtime lifecycle—not a fleet of domain microservices.
 
-## Runtime/process boundaries
+## Trust and network boundaries
 
-- Desktop frontend ↔ local API: authenticated local channel with origin/CSRF protections and per-install credentials. Do not expose a permissive unauthenticated localhost server.
-- Tauri ↔ OS: explicit command allowlist and permission prompts; no arbitrary shell bridge.
-- Backend ↔ Ollama: configured local endpoint, bounded requests, runtime/model capability checks. Never assume a model name or feature from a tag.
-- Backend ↔ PostgreSQL: migrations, least-privileged application DB role; database name `cyber-ai` as required.
-- Backend ↔ filesystem: configured data root, path-safe APIs and separate managed artifact area. User-selected paths require scoped grants.
-- Sandbox: separate constrained worker boundary to be selected and threat-tested; do not execute untrusted code in the API process.
+- Browser → platform: authenticated sessions/tokens, CSRF/origin protection, tenant context derived from membership. Client-supplied tenant IDs are selectors only and always reauthorized.
+- Device Node → platform: outbound mutually authenticated/device-bound session; pair/approve/rotate/revoke identity; per-device short-lived scoped capability grants; heartbeat and command IDs; request/response/event correlation and cancellation.
+- Platform → device: messages only on the node's authenticated outbound session. Each operation names capability, tenant/workspace/principal, resource handle, scope, expiry and budget. Node validates local policy and user consent. Never offer arbitrary filesystem path or shell RPC.
+- Node → local Ollama: local configured endpoint, discovery and capability negotiation. Never assume model IDs/capability by name; never expose the Ollama management API remotely.
+- Platform → CipherDB: typed client API, authorized tenant context and bounded operations. Browser and Device Node never receive DB credentials or raw DB protocol access.
+- Device-local files/models/cache remain on device unless the user explicitly selects an upload/sync operation with clear destination and policy.
 
-## Technology compatibility findings (verified 2026-11-30)
+## Data ownership principles
 
-- Tauri 2 supports framework-agnostic frontend assets and documents Vite as recommended for React SPA; it requires Rust and OS-specific dependencies. Windows uses WebView2. This validates the proposed shell + React/TS direction, subject to build matrix testing. [Tauri frontend configuration](https://v2.tauri.app/start/frontend/) · [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/)
-- React documents TypeScript integration via JSX and React type packages; no conflict with a Vite SPA is identified. Pin matching current versions at implementation time and build in CI. [React TypeScript guide](https://react.dev/learn/typescript)
-- FastAPI is compatible as the HTTP framework direction, but its own docs warn versions below 1.0 can have breaking minor releases and recommend pinning a tested range. Do not select a version until Python/OS/runtime dependencies are tested. [FastAPI versioning](https://fastapi.tiangolo.com/deployment/versions/)
-- Ollama officially documents local API at `localhost:11434`, chat streaming, local model list/manage endpoints, vision images and embeddings. Its API is not strictly versioned; adapter contract tests and runtime version/capability reporting are required. Cloud endpoints must remain opt-in. [API](https://github.com/ollama/ollama/blob/main/docs/api/introduction.mdx) · [Vision](https://github.com/ollama/ollama/blob/main/docs/capabilities/vision.mdx) · [Embeddings](https://github.com/ollama/ollama/blob/main/docs/capabilities/embeddings.mdx)
-- pgvector documents PostgreSQL 13+ support and release artifacts for current PostgreSQL majors; packaging differs by OS. PostgreSQL gives major releases yearly and five-year support windows. A target major must be selected with installer/extension/upgrade testing; do not infer universal Windows packaging compatibility from Docker/Linux artifacts. [pgvector](https://github.com/pgvector/pgvector) · [PostgreSQL version policy](https://www.postgresql.org/support/versioning/)
-- PyTorch installation is platform and accelerator dependent; current selector documents CPU/CUDA/ROCm variants and a Python baseline that changes by release. Keep it optional and isolated from the core backend dependency set. [PyTorch install selector](https://pytorch.org/get-started/locally/)
+Central CipherDB is authoritative for organizations, users, memberships, workspaces, role grants, invitations, device registration/revocation, conversation metadata/messages intended for cross-device browser continuity, orchestration/job state, audit, file metadata, memory/knowledge metadata, index metadata and backup manifests. Tenant-owned objects carry tenant/workspace ownership and server-enforced ACLs.
 
-Verification is documentation-level only. No versions were pinned and no compatibility build was run. Tool chains, Ollama, PostgreSQL/pgvector, Tauri bundling, Python wheels and GPU matrix need a Phase 1 spike.
+Device Node owns local model inventory/runtime facts, local file bytes, scoped file handles, device hardware facts, transient caches, local execution/media artifacts until explicitly uploaded, and device-side permission/audit events pending policy-approved sync. Never silently copy a whole local directory or customer content to central storage. Exact retention/sync choices remain unresolved.
 
-## Proposed repository structure
+## Compatibility and implementation state
+
+No target OS, browser, Device Node framework, central Python version, API protocol, CipherDB format or dependency versions are pinned. No compatibility or runtime test has been run. Cross-platform/browser support is required from the start and must be proven for each declared matrix. Tauri is not the primary UI direction. Existing documentation references to PostgreSQL/pgvector are superseded by this re-baseline; CipherDB is required and is not yet implemented.
+
+## Growing repository layout
 
 ```text
-CipherNode-V4/
-├── apps/desktop/                 # Tauri shell and narrowly scoped OS bridge
-├── apps/frontend/                # React + TypeScript SPA
-├── backend/                      # FastAPI composition root, API, auth, config
-├── core/                          # domain/application modules (conversations, models,
-│                                  # orchestration, memory, retrieval, multimodal, resources)
-├── agents/                        # role policies/contracts; no agent-specific runtime duplication
-├── modes/                         # CipherDuet, Handshake, supervised/autonomous policies
-├── execution/                     # vault, sandbox, desktop pilot, permissions, artifacts
-├── knowledge/                     # ingestion, document intelligence, embeddings, retrieval
-├── studios/                       # image, audio, visual workflows
-├── academy/                       # lesson/exercise/evaluation/progress domains
-├── infrastructure/                # DB, storage, runtime, hardware, monitoring, backup adapters
-├── security/                      # audit, secrets, policy, threat models
-├── tests/                          # unit, integration, security, performance, end-to-end
-├── docs/{requirements,architecture,decisions,testing,api}/
-├── scripts/                        # reproducible developer/release utilities
-├── docker/                         # optional reproducible DB/dev and isolated worker images
-├── AGENTS.md
-├── README.md
-└── .gitignore
+apps/web/                 # React/TS browser client (first web slice)
+platform/                 # FastAPI modular monolith and owned domain modules
+device-node/              # cross-platform native node and capability adapters
+cipherdb/                 # product-owned database engine/client/catalog/recovery
+workers/                  # only isolated parser, execution or media workers as needed
+tests/                     # grows with unit/contract/integration/security/E2E slices
+docs/{requirements,architecture,decisions,roadmap,testing}/
 ```
 
-This is a logical map, not an instruction to create empty directories. Introduce a module only with its first defined contract and vertical slice. Keep package count and deployment topology small; split processes only for isolation, independent lifecycle or resource control.
+This is a logical proposal, not permission to create scaffolding. Add packages only with a real contract and vertical slice. Optional desktop UI, SQL compatibility, replication and clustering are not assumed.

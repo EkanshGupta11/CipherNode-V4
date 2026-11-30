@@ -1,34 +1,33 @@
-# Data flow
+# Data flow and data placement
 
-Status: proposed flows, not implemented. All durable records and artifacts are local by default. Network egress is denied unless a configured optional adapter is invoked under policy.
+Proposed architecture only. Central CipherDB is authoritative for tenant/platform records. Device Node keeps local assets and acts only under paired, scoped capabilities. Offline synchronization and conflict resolution are unresolved; no automatic multi-writer merge is implied.
 
-## Chat and streaming
+## Browser login and tenant context
 
-1. UI submits a user message with thread ID and idempotency key.
-2. API authenticates the local client, validates input/attachments and authorizes thread access.
-3. Conversation use case commits the message and a generation job/request record.
-4. Model adapter verifies runtime availability and model capabilities, then sends request to configured Ollama/local runtime.
-5. Provider chunks are normalized to internal events (`started`, `delta`, `usage`, `completed`, `failed`, `cancelled`). API streams events to UI; reconnect uses run/event cursor if supported by chosen transport.
-6. Final assistant message and usage/runtime metadata commit durably. Cancellation propagates to provider where supported; terminal state is reconciled after disconnect.
+Browser authenticates to central platform → identity resolves user/session → user selects organization/workspace from current memberships → platform authorizes every object/action and stamps verified tenant/workspace context on internal operations → CipherDB enforces typed scoped operations. Tenant IDs in browser requests are selectors, never authority. Invitation acceptance creates a membership only after authenticated, expiring, single-use invite validation.
 
-Prompts and outputs stay local unless user explicitly configures an external provider. Audit stores action metadata and identifiers, not prompt contents by default.
+## Device registration and outbound pairing
 
-## Document ingestion and retrieval
+Device Node generates/obtains device identity → user starts pairing in authenticated browser/platform → short-lived one-time pairing transaction binds device to user/org and requires local confirmation → platform records device and capability grants → node opens authenticated outbound channel → platform sends scoped capability requests only over that channel. Revocation kills sessions and grants. No inbound listener is opened for remote control. Pairing method, key custody and recovery are open decisions.
 
-Upload or user-granted file reference → size/type/quarantine checks → immutable source blob → parser job in constrained worker → text plus page/region offsets → chunk records with source hash/parser version → locally selected embedding adapter → vector rows tagged with model ID/revision/dimension → indexed status. Query embeds with matching index configuration, filters by principal/workspace and ACL before nearest-neighbor ranking, then returns chunks with source references. Generation receives only authorized excerpts and returns citations linking to source/page. Parser/embedding failure leaves source and job state inspectable; reindexing creates a new index version before activation.
+## Browser-to-local-AI workflow
 
-## Agent/orchestration
+Browser submits tenant/workspace thread and prompt → central API authenticates and authorizes conversation → platform records durable user message and generation state in CipherDB → router chooses an authorized online paired node with requested model capability → typed command sent over node's authenticated outbound channel → node validates current identity/grant/user-local policy and discovers/uses actual Ollama model → streamed deltas travel node → platform, are associated with run/tenant/device and streamed to browser → final state persists in CipherDB. Cancellation/revocation/node loss stops or marks interrupted; reconnect/replay is idempotency-checked. Platform does not receive arbitrary device paths or shell commands.
 
-User goal → mode and policy resolution → planner emits typed plan → orchestrator validates dependency graph, budgets and required approvals → role invocation(s) → validated structured results → broker-mediated tool actions → checkpoint and audit events → Arbiter/user-facing synthesis. Each step records inputs by reference, output digest, role/provider metadata, policy decision and checkpoint. Secrets and unrelated conversation context are excluded.
+## Central versus device data
 
-## Execution Vault and Desktop Pilot
+**Central CipherDB/platform:** orgs, users, memberships, roles, invites, device registry/revocation, workspaces, conversations explicitly intended for cross-browser continuity, run/job state, approvals, audit, file metadata, memory/knowledge metadata and later vector records, studio/Academy records, backup manifests. Tenant scopes and retention apply.
 
-Request → authorization and explicit capability grant → immutable execution/action specification → isolated worker or OS adapter → live status/cancel signal → bounded output/artifacts → result, resource usage and audit. Desktop actions require a visible user-approved session and narrow app/window/action scope; sensitive actions pause for approval. Execution code cannot access backend credentials, database socket or arbitrary host paths. Exact isolation primitive is unresolved pending target OS and threat tests.
+**Device-local:** model weights and installed model inventory, Ollama/runtime details, device hardware facts, local file bytes and scoped opaque file handles, temporary input/output, local artifacts unless user uploads, local execution environment, device permission state and pending audit events. Browser or central platform never silently syncs these. Explicit upload/sync must name destination, tenant, scope, retention and size.
 
-## Media and voice
+## Offline and conflict behavior
 
-Typed workflow job links inputs, engine capability, consent/permission, limits and output artifact. Audio capture goes through OS permission; transcription, synthesis and image operations use selected local engines by default. Outputs are stored as artifacts with checksums, derivation links and retention. Unsupported model/codec/accelerator returns capability error instead of synthetic result.
+Unresolved: whether a browser can use central app offline; whether a Device Node may queue operations; which objects may be created offline; conflict policy for simultaneous edits; merge semantics for threads, files, memory and audit; revocation behavior during disconnection; retention of queued prompts/artifacts; whether node-local cache is encrypted; and how stale membership is bounded. Safe provisional posture: local inference can continue only for already authorized local actions under unexpired grant; central persistence/tenant-shared writes require online authorization until a sync/conflict ADR is approved. This is a recommendation, not an accepted product decision.
 
-## Backup and recovery
+## Documents, retrieval and media
 
-Snapshot DB plus object manifest and blobs at a consistent boundary; encrypt backup using user/organization-managed key policy; verify checksums and restore into isolated target. Recovery must preserve cross-references and audit sequence. Key recovery and RPO/RTO are product decisions. Backups contain customer data and never leave local boundary absent explicit destination configuration.
+Upload or explicitly granted local file reference → tenant/ownership checks → bounded parser worker → source blob placement chosen by policy → text/page offsets and chunks → local embedding adapter → CipherDB vector roadmap/index version. Query checks tenant ACL before ranking and returns citations. Device-local source remains local unless uploaded. Media jobs use typed engine capability/consent, bounded artifact result and provenance. Agent actions pass through orchestration and scoped capability broker.
+
+## Recovery and audit
+
+CipherDB snapshot + durable journal boundary + manifests are backed up consistently. Device pending audit events sync with stable IDs and authenticated device identity, subject to retention/conflict decision. Audit records metadata by default, not prompt/file body. Restore must verify checksums and tenant/reference integrity.

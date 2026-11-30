@@ -1,27 +1,27 @@
 # Deployment architecture
 
-Proposed initial target is a single-user desktop installation with local backend, local data and optional external local services (Ollama/PostgreSQL). Multi-user server, organization tenancy and remote clients are not assumed.
+Proposed profiles share browser client, Python/FastAPI modular central platform, integrated CipherDB, outbound authenticated Device Nodes and tenant-aware authorization. No deployment artifact or compatibility matrix exists yet.
 
-## Desktop profile
+## Hosted multi-tenant profile
 
-Tauri shell + bundled React SPA; backend process launched and supervised by desktop shell/service manager; PostgreSQL database `cyber-ai`; local artifact directory with restrictive OS ACLs; configured Ollama runtime. Whether PostgreSQL/Ollama are bundled, installed separately, or containerized is unresolved by OS. Avoid Docker as a mandatory consumer prerequisite unless product research validates it. A backend service must bind to loopback and authenticate the desktop client.
+Operator runs central web/API control plane and CipherDB as one managed product deployment boundary (process separation may be chosen for recovery/isolation). Browser clients connect over secure web transport. Organizations, users, memberships, workspaces, jobs, audit and shared conversation records are centrally managed. Device Nodes establish authenticated outbound sessions; no inbound device ports. Per-tenant quotas, resource limits, backup/restore, retention/deletion, residency, key management, availability and service isolation are required. Customer files/local models remain on the device unless explicitly uploaded. Hosted operations must not log customer data externally or use it for training.
 
-## Development profile
+## Self-hosted multi-tenant profile
 
-Separate frontend dev server, Tauri dev host, Python backend and developer-managed PostgreSQL/pgvector/Ollama. Compose may offer reproducible optional infrastructure, not dictate production. All ports/paths/credentials come from validated config. Seed data is test-only and never shipped as product functionality.
+Organization operates the same central modules and integrated CipherDB in its own environment; users access browser UI through its declared network boundary. Device Nodes connect outbound to the configured self-hosted endpoint. Model/assets may be provisioned locally or on-device. Tenant and user management is still foundational; self-hosted does not mean single-user. Package includes CipherDB and admin diagnostics/backup/restore. No PostgreSQL/SQLite or customer-managed DB fallback.
 
-## Organization/air-gap profile (future deployment decision)
+## Device Node profile
 
-Potential managed local server with multiple clients, centralized identity, tenancy, backup and controlled model cache. This is a distinct threat, availability and operations profile and requires explicit ADRs. Do not stretch desktop assumptions into a server deployment without architecture review.
+Native, cross-platform node runs on Windows, macOS and Linux from beginning of supported product scope. It holds a device identity, paired organization/user association, capability grants, local runtime inventory, local file handles and resource facts. It opens outbound authenticated sessions; revocation shuts down grants/sessions. It exposes no arbitrary inbound remote control. Tauri-based desktop UI is optional and not required. Exact Node language, signing, update channel, sandbox and OS permission APIs remain open and need per-OS spikes.
 
-## Configuration and lifecycle
+## Central versus local persistence
 
-Validated layered config: packaged defaults → OS-protected user config → explicit environment/administrator overrides. No secrets in frontend. Startup checks DB schema, storage permissions, runtime endpoint and resource capability, then exposes degraded capabilities precisely. Migrations are versioned and backup-gated; rollback strategy must account for data migrations. Updates are signed, staged and reversible where possible; offline update bundle has integrity metadata.
+CipherDB holds central identity/tenant/workspace/conversation/job/audit/metadata data. Device stores local model assets, file bytes, local capability state and transient artifacts until explicitly uploaded. The platform does not gain unrestricted device filesystem or shell access. Offline queue/conflict semantics remain unresolved and must be approved before sync claims.
 
-## Observability and operations
+## Lifecycle and operations
 
-Local structured logs, bounded rotation and user-controlled export; redact content. Health endpoints are loopback-only and report components/capabilities without secrets. Resource monitoring samples only necessary metrics. Backups include DB plus artifact manifest/blobs and are restore-tested. Define crash recovery, disk-full behavior, model-download interruption, process shutdown/cancellation and upgrade handling before release.
+Validated configuration separates hosted operator secrets from browser and node data. Startup checks CipherDB catalog/format/recovery status, app schema migration, storage, node channel and runtime capabilities. CipherDB backup/restore and integrity diagnostics are product components. Signed, staged updates need rollback and schema compatibility. Health/metrics disclose missing services without customer content. Define quotas, noisy-neighbor controls, tenant deletion, key recovery, disaster recovery and migration before production release.
 
-## Compatibility and packaging risk
+## Compatibility gates
 
-Tauri has per-OS build prerequisites (Rust, system libraries, Windows WebView2/C++ tooling). Python native wheels, PostgreSQL extension distribution, Ollama support and GPU frameworks vary by OS/architecture. Create a CI build matrix and tested install matrix before choosing pinned versions. No deployment artifact has been built or tested in Phase 0.
+Declare browser matrix and OS targets; test browser ↔ platform, platform ↔ CipherDB, node outbound channel and local Ollama independently and end-to-end on Windows/macOS/Linux. Test hosted and self-hosted install/upgrade. No OS/browser/engine/database compatibility claim is made yet. Version pinning waits for reproducible spikes.

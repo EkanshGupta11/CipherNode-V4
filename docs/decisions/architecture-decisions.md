@@ -1,69 +1,50 @@
 # Architecture decisions and open decisions
 
-Decision log is proposed unless explicitly marked. Date: 2026-11-30.
+Date: Phase 0.6 re-baseline. Requirements corrected by product owner are authoritative. Recommendations below remain proposals; no unstated approval is inferred.
 
-## Accepted direction
+## Confirmed constraints
 
-### ADR-001: Modular monolith
+- Product is web-first and multi-tenant from the beginning; browser is primary UI; native cross-platform Device Node is required for Windows, macOS and Linux product scope.
+- Central platform/control plane + authenticated outbound Device Node + integrated product-owned CipherDB.
+- No PostgreSQL, pgvector, SQLite or hidden database fallback. CipherDB is a real database subsystem, not a JSON wrapper.
+- Tauri is not assumed as primary UI; optional desktop wrapper only by decision.
+- Preserve all features and IDs; J-02 future V2 remains deferred.
+- Local-first Ollama adapter discovers IDs/capabilities; no mandatory external AI APIs, external customer-data logging or training.
+- No unrestricted central device filesystem/shell; untrusted code not in API process; no air-gap claim before full evidence.
 
-**Decision:** one Python/FastAPI application process with strongly bounded domain modules and adapter ports. Tauri/React is a desktop client; PostgreSQL and Ollama are infrastructure processes. **Reason:** fits local-first appliance deployment while keeping operations and data consistency simpler than microservices. **Trade-off:** long-running GPU/media/execution work still needs isolated workers; worker is a security/resource boundary, not a new business microservice. **Status:** proposed by product owner; refine during implementation.
+## Proposed ADR directions (not implementation approvals)
 
-### ADR-002: Local-first provider boundary
+### ADR-001 Modular central platform
+One Python/FastAPI modular monolith hosts central product modules. Separate Device Node and constrained workers exist for local capability/security/resource boundaries. No domain microservice fleet. Trade-off: central scaling/availability and noisy-neighbor controls need decisions.
 
-**Decision:** all inference goes through a capability-aware provider interface; local Ollama is the initial adapter. No model ID is hardcoded as universal. Cloud adapters are optional, explicitly configured and policy-controlled. **Trade-off:** provider feature parity is not assumed; API and model capabilities need negotiation and tests.
+### ADR-002 Browser-first + Device Node
+React/TypeScript browser app is primary. Native node is required and opens authenticated outbound sessions; pairing, revocation and scoped capability grants mediate local models/files/hardware and later desktop/execution. Device framework/protocol/key custody are open.
 
-### ADR-003: PostgreSQL + pgvector
+### ADR-003 CipherDB
+CipherDB is integrated product-owned durable typed database. V1 deliberately limited; spec at `../architecture/cipherdb-specification.md`. SQL/PostgreSQL compatibility, replication/clustering and advanced features are non-goals unless approved. Vector storage/indexing comes in RAG phase in same engine. Engine language, on-disk format, protocol and transaction semantics remain open.
 
-**Decision:** relational source of truth and vector extension in database named `cyber-ai`. **Trade-off:** extension packaging/upgrade burden across desktop OSes; deployment spike required. pgvector supports PostgreSQL 13+, but exact selected major/extension binary matrix remains open.
+### ADR-004 Tenant-first security
+Org/user/workspace/membership/invitation/device/role records and server-derived tenant checks exist from first slice. No later retrofit. Defense in depth across API and CipherDB; tenant isolation blocks release on any failure.
 
-### ADR-004: Desktop boundary via Tauri 2 + React/TypeScript
+### ADR-005 Local inference boundary
+Ollama initial local adapter on paired nodes; discovery/capability negotiation only. External providers disabled until explicit configuration and policy approval.
 
-**Decision:** Tauri shell with static React SPA (Vite is documented recommended path). OS access is mediated by narrow commands. **Trade-off:** Rust toolchain/WebView behavior and OS permissions add platform-specific validation.
+### ADR-006 Optional desktop wrapper and scientific packs
+No required Tauri wrapper. Heavy scientific/GPU dependencies remain optional or isolated. Both choices preserve proposed scope while reducing mandatory install burden; exact packaging is unresolved.
 
-### ADR-005: Heavy scientific stack optional
+## Requirements and proposal distinction
 
-**Decision:** PyTorch and GPU/scientific extras are capability packs or isolated worker environments, not mandatory API dependencies. **Reason:** hardware and wheel compatibility varies; keep base install lighter. **Trade-off:** users without pack do not receive those capabilities and UI must represent that honestly.
+The product-owner corrections in `requirements-matrix.md` are confirmed constraints for planning. Defaults such as hosted/self-hosted deployment topology, device protocol, CipherDB file format, browser session model, offline queues and conflict resolution are recommendations pending explicit owner disposition. Compatibility claims remain unverified.
 
-## Proposed repository structure
+## Decision register
+
+See `phase-1-product-decisions.md`. All product decisions use PD-01 onward, avoiding collision with existing Desktop Pilot requirement IDs D-01/D-02. No approval is recorded in that register.
+
+## Repository structure proposal
 
 ```text
-CipherNode-V4/
-├── apps/{desktop,frontend}/
-├── backend/{api,application,authentication,authorization,configuration,events}/
-├── core/{intelligence,orchestration,conversations,models,memory,retrieval,multimodal,reasoning,resource_manager}/
-├── agents/{router,architect,coder,critic,visualizer,arbiter}/
-├── modes/{cipherduet,handshake,autonomous}/
-├── execution/{vault,python_runtime,sandbox,desktop_pilot,permissions,artifacts}/
-├── knowledge/{document_intelligence,ingestion,embeddings,vector_search,research_rag}/
-├── studios/{image_studio,audio_studio,visual_engine}/
-├── academy/{lessons,exercises,evaluations,progress}/
-├── infrastructure/{database,storage,model_runtime,hardware,monitoring,backup}/
-├── security/{audit,secrets,policies,threat_models}/
-├── tests/{unit,integration,security,performance,e2e}/
-├── docs/{architecture,requirements,decisions,api,testing}/
-├── scripts/  docker/  AGENTS.md  README.md  .gitignore
+apps/web/       platform/       device-node/       cipherdb/
+workers/        tests/          docs/{requirements,architecture,decisions,roadmap,testing}/
 ```
 
-Logical only. Folders appear alongside first contract/vertical slice; no empty scaffolding is required.
-
-## Unresolved decisions (must be answered or explicitly deferred)
-
-1. Initial target OSes/architectures, supported OS lifecycle, and minimum CPU/RAM/disk/GPU tiers?
-2. Single-user desktop only for V1, or organization/server and multi-user tenancy in initial release?
-3. Is PostgreSQL mandatory in consumer install, embedded/managed as a service, or externally administered? Which exact supported OS packaging path for pgvector?
-4. JWT issuer/bootstrap for local desktop: local account/password, OS identity, organization IdP, or combinations? Password recovery and signing-key custody?
-5. Data encryption-at-rest/key recovery, retention/deletion, export, and tenant/workspace boundaries?
-6. Which named, licensed model assets are supported initially for chat, vision, embeddings, speech and image editing? User-managed downloads or curated bundles? Minimum context/quality expectations?
-7. Which local speech recognition/synthesis and image-editing engines are intended? Hardware, codec, license and offline requirements?
-8. Sandbox mechanism per OS (container, restricted process, VM, other), network policy, allowed packages, persistence and threat level? Arbitrary Python package installation allowed?
-9. Desktop Pilot supported OS/apps and actions; how are user-visible approvals and sensitive operations defined?
-10. Meaning of CipherDuet and Handshake user experience/transition rules; what distinguishes supervised from autonomous limits?
-11. Agent identity, role prompt ownership, model selection, deterministic vs model-generated plans, maximum parallelism/time/token/cost budgets?
-12. External integrations allowed, configuration UX and egress review policy?
-13. Backup destination/key custody, retention, RPO/RTO and restore target?
-14. Academy content ownership, evaluation rubric, progress portability and any education/privacy constraints?
-15. V2 file OS scope and boundary with actual filesystem operations?
-
-## Compatibility evidence status
-
-Official documentation confirms the broad choices can interoperate at the interface level, but no exact versions or builds are approved. See compatibility findings in `system-architecture.md`. Phase 1 should produce a pinned lockfile/build matrix, minimal vertical proof and version compatibility ADR before implementation expands.
+Grow with real vertical slices only; no empty directories. Further conceptual module map lives in system architecture.

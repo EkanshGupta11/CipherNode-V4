@@ -1,37 +1,39 @@
 # Security architecture
 
-Status: design baseline, not a security certification. Threat model and OS-specific controls require review before implementation of execution or desktop automation.
+Status: proposed baseline, not a certification or tested design. Multi-tenancy and device trust are foundational. Threat model review and tests precede release claims.
 
 ## Assets and threats
 
-Assets: prompts, conversations, files, derived embeddings, memory, credentials, model configuration, execution artifacts, audit history and desktop control. Threats include malicious documents/model output, prompt injection, cross-user data access, local web origin abuse, compromised dependency/runtime, sandbox escape, path traversal, token theft, unauthorized desktop action, resource exhaustion, backup theft and accidental network egress.
+Assets: tenant records, prompts, files, memory, embeddings, credentials, model/runtime state, device identity, approvals, execution/media artifacts, CipherDB journal/backups and audit. Threats: cross-tenant access, confused deputy, invitation abuse, stolen/replayed device identity, rogue node pairing, revoked node reconnection, browser CSRF/XSS, malicious model/document output, filesystem/shell escalation, sandbox escape, CipherDB corruption/replay, backup theft, resource exhaustion and unintended egress.
 
 ## Trust boundaries
 
-1. React WebView is untrusted input; validate every API and Tauri command.
-2. Loopback API is not inherently private. Bind narrowly; pair with per-install secret/session, strict origin/CSRF checks and rate limits. Never put long-lived credentials in frontend storage.
-3. Backend application is trusted for policy but treats models, files, retrieved text and tool output as untrusted.
-4. Ollama/model runtime is a separate local process and may have broad local access; configure loopback only and document its trust implications. Do not expose its management API to remote networks.
-5. Sandbox worker is hostile-code boundary; deny network and host mounts by default, drop privileges, cap CPU/memory/process count/time/disk, isolate temp storage, and destroy after job. Validate actual platform primitive against escape tests; no claim before evidence.
-6. Desktop adapter crosses into user session; require user-visible session, scoped action grants, immediate stop, and sensitive-action approvals.
-7. Database/artifact/backup stores are local protected data; use OS permissions and encryption-at-rest strategy selected per deployment.
+1. Browser is an untrusted client. API validates every field and origin; UI visibility is not authorization.
+2. Central platform is trusted to resolve memberships and policy but treats model, document, node and user content as untrusted.
+3. Device Node is separately trusted only after cryptographic registration/pairing; it remains user-controlled and may be compromised. Give it no central-wide access.
+4. Node-to-platform is outbound authenticated and device-bound. No arbitrary inbound remote-control port. Each request carries short-lived scoped capability, tenant/principal, resource handle, expiry, nonce, budget and cancellation. Revocation invalidates active channels/grants; exact mechanism requires spike.
+5. Device-local Ollama, files and OS adapters are not remotely exposed. No arbitrary path/shell API. Local user consent guards file/desktop/execution capability.
+6. CipherDB is trusted persistence boundary; browser/node cannot open DB protocol. Internal clients are least-privileged and tenant scope is mandatory. Corruption is detected, not silently ignored.
+7. Isolated workers execute hostile parsing/code/media only after OS-specific boundary tests; no untrusted code in API process.
 
-## Identity and authorization
+## Tenant identity and authorization
 
-JWT is required by product, but local desktop bootstrap/session design is unresolved. Define issuer, audience, short access-token lifetime, refresh rotation/reuse detection, signing-key storage/rotation, revocation and logout before implementation. Roles Admin, Researcher and Analyst are coarse bundles only; every operation also checks resource ownership, workspace scope and action permission. Default deny. Admin does not bypass explicit execution safety boundaries. Approval is bound to principal, exact action/resource, scope, expiry and one-time nonce; any material plan change requires a new approval.
+Organizations, users, workspaces, memberships, Admin/Researcher/Analyst roles, invitations and devices are core records. Authenticate user; derive tenant membership and workspace scope server-side for every request/job/event/artifact. Role is only a permission bundle; check resource owner, tenant, workspace, action and capability. Do not trust caller-supplied tenant IDs or JWT role claims without current membership/revocation checks. Invitations are expiring, single-use, purpose-bound. Device pairing establishes identity but not blanket permissions. Device revocation blocks future and active requests. Prevent IDOR, enumeration and cross-tenant timing/result leakage. CipherDB and application layers both enforce scope.
 
-## Data handling and privacy
+JWT/session issuer, browser cookie/token model, MFA/SSO, signing-key custody, refresh rotation, device certificates/keys, pair confirmation and recovery are unresolved. Central web session should favor secure HttpOnly cookie protections if browser architecture permits; this remains a recommendation pending design review.
 
-- Data classification, retention, deletion/export and organization tenancy remain to be decided. Minimize content in logs and telemetry; default logs include event IDs, timing, provider status and error codes, not prompts/files.
-- No mandatory cloud AI or remote telemetry. Optional external integrations require explicit endpoint/credential setup, per-request disclosure and egress allowlist. External training is prohibited.
-- Secrets are loaded from OS credential store or protected configuration; never stored in repo, prompt, artifact, crash report or frontend bundle.
-- Encryption at rest and backup encryption must be specified per OS and deployment; PostgreSQL/pgvector do not themselves establish this guarantee.
-- Audit records identify actor, action, target reference, authorization decision, approval, timestamp, outcome and correlation ID. Protect from ordinary application update/delete; retention and tamper-evidence strategy are open decisions.
+## Device capability model
 
-## API and dependency controls
+Capabilities are individually named (e.g., model discovery/generation, selected file handle read, screen capture, bounded execution), scoped to device + tenant/user + resource, action, limits and expiry. Grant issuance/revocation is audited. Node validates grants locally and may require fresh local confirmation. Do not expose general-purpose shell, path traversal, arbitrary process execution or directory enumeration. The server routes structured actions; node decides whether its current consent/grant permits them.
 
-Schema validation, size limits, content-type allowlists, timeouts, cancellation, per-principal quotas, secure headers and structured error redaction. Pin and inventory dependencies; verify signatures/hashes and licenses for offline bundles; separate optional heavyweight extras. Model downloads are explicit operations and disclose size/source/license. Reject unrecognized capabilities rather than guessing.
+## Data/privacy and operational security
 
-## Required security evidence before claims
+- No mandatory external AI; external adapters explicitly configured. No external customer-data logs or training. Default deny egress from central and node except declared connection/update/model download paths with user/operator consent.
+- Minimize audit/diagnostics; no prompt/file body by default. Keep content on device until explicit upload. Define residency, retention, deletion/export and legal hold before hosted profile release.
+- Protect central CipherDB files/journal/backups with OS service account, encryption/key policy and access controls. Do not log sensitive values in DB diagnostics.
+- TLS in transit; secure browser sessions, CSRF/origin protections, CSP and rate limits; device certificate/session replay protection and key rotation.
+- Cross-tenant isolation is a release-blocking invariant. Test every API, stream, search, job, backup, audit export, event subscription and device route.
 
-Threat-model review; auth/RBAC tests; cross-scope isolation tests; fuzzing/validation of file inputs; path traversal tests; prompt injection tests with tool policy; sandbox boundary and resource-limit tests on each target OS; API origin/CSRF tests; dependency/SBOM and offline egress inspection; backup confidentiality/restore tests; desktop approval/cancel/audit tests. No evidence exists yet.
+## Required evidence
+
+Threat model review; auth/role and invitation tests; adversarial two-tenant isolation; browser CSRF/XSS/session tests; device pairing/revocation/replay tests; node outbound-only network validation; capability path/shell denial; CipherDB authorization/concurrency/crash/corruption tests; worker escape/resource tests; file/parser/prompt-injection tests; key and backup recovery; egress inspection. All are NOT RUN. Do not claim secure/production/air-gap compatibility without target evidence.
