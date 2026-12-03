@@ -1,6 +1,6 @@
 # Acceptance criteria and evidence policy
 
-All tests/builds are currently **NOT RUN**. This document specifies future evidence, not outcomes. Tests must use real integrations where functionality is claimed.
+Product acceptance tests/builds are **NOT RUN** unless an experimental proof is explicitly recorded in its phase report. This document specifies future product evidence, not outcomes. Tests must use real integrations where functionality is claimed.
 
 ## Evidence levels
 
@@ -31,6 +31,8 @@ All tests/builds are currently **NOT RUN**. This document specifies future evide
 ## CipherDB-specific test gates
 
 Run deterministic serialization/schema/property tests; concurrent clients and conflicting writes; kill process at journal/catalog/index/migration/snapshot boundaries; restore acknowledged commits; detect truncated or corrupted pages/indexes/journal; rebuild indexes; validate protocol errors and bounds; two-tenant same-key access attempts; backup/restore; migration crash/retry. Define performance targets only after workload/tenant/device tiers are approved. All NOT RUN.
+
+P1.1.1's isolated prototype evidence is reported separately in `../architecture/cipherdb-p1-1-1-test-report.md`; it does not satisfy product integration, OS matrix, power-loss, production catalog, or release gates. Its experimental contract includes one writable owner, WAL-committed catalog changes, additive-only schema migration, point-read validation and conservative table-epoch equality-query validation. Unsupported physical formats fail closed. Process-crash and injected-failure outcomes remain prototype evidence only.
 
 ## First vertical slice release gate
 
