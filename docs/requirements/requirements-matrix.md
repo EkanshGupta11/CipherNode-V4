@@ -74,6 +74,19 @@ Phase 0.6 re-baseline. All items are planned, not implemented. Existing requirem
 | DB-01 | CipherDB v1 provides durable typed schemas/catalog, client protocol, transactions/concurrency, crash-safe WAL or equivalent, recovery, indexes, migrations, tenant-aware access, backup/restore and diagnostics | CipherDB specification and P1.1 engine proof | Concurrent clients, crash points, recovery, corruption detection, schema migration/rollback and tenant-isolation tests. |
 | DB-02 | CipherDB roadmap adds vector storage/indexing in same product-owned engine for RAG; SQL compatibility, replication/clustering and other advanced capabilities are not assumed | DB-01, K-03 | Vector quality/perf/corruption/recovery tests in K-03; explicit ADR before any advanced capability. |
 
+## Agent Forge (proposed requirements; future work only)
+
+The following AF IDs record product intent and the proposal in `../architecture/agent-forge-specification.md`. They do not change existing IDs or imply implementation.
+
+| ID | Requirement | Dependencies | Proposed phase |
+|---|---|---|---|
+| AF-01 | Authorized, bounded Forge create/update workflow; internet egress is default-deny and limited to that operation | Tenant roles, isolated ingestion, approved egress/source policy | P3 design; later Forge implementation after policy approval |
+| AF-02 | Saved reusable Forge Instances have immutable versions and explicit publish/activation/deactivation | CipherDB versioned records, session/user activation policy | P3 design; later Forge implementation |
+| AF-03 | Preserve source URLs, publishers, retrieval/effective dates, document versions, licenses and provenance | K-02 ingestion and source metadata | P3 provenance design; later Forge implementation |
+| AF-04 | Tenant/workspace permissions govern Forge lifecycle, versions, retrieval and activation | ORG-01, I-02, K-03 | P1.2 identity foundation and P3 retrieval; later Forge implementation |
+| AF-05 | Future Forge retrieval can use transactional CipherDB vector/index versions and identify cited sources | DB-02, K-03, vector design approval | P3 |
+| AF-06 | Legal Forge metadata represents jurisdiction, authority, applicable dates, coverage gaps, conflicts, amendments and supersession | K-02 provenance, legal domain review | P3 schema design; later Forge implementation |
+
 ## State and dependency order
 
 All requirements are planned and unimplemented; every test is NOT RUN. No exact platform, browser, runtime or DB compatibility is claimed. Dependencies: (1) threat model and CipherDB contract; (2) tenant identity, roles, memberships and authorization; (3) secure Device Node identity/pairing/outbound channel; (4) real browser-to-node Ollama workflow; (5) knowledge/media/agents/execution/desktop capabilities; (6) backups, offline synchronization and deployment acceptance. Heavy scientific/GPU dependencies remain optional. J-02 is future V2.
