@@ -1,12 +1,21 @@
-"""Experimental CipherDB P1.1.1 proof. Disposable; not production software."""
+"""Experimental CipherDB P1.1.1 / P1.2.1 prototype.
+
+Disposable and experimental; not production software.
+Python in-process encapsulation prevents accidental scope selection by modular
+repositories and route handlers, but is NOT a security boundary against
+arbitrary code execution in the same Python process.
+"""
 from __future__ import annotations
 
 import errno
 import ctypes
 import hashlib
+import hmac
 import json
+import math
 import os
 import platform
+import secrets
 import struct
 import sys
 import tempfile
@@ -19,6 +28,11 @@ from typing import Any, Callable
 
 FORMAT_VERSION = 2
 CATALOG_VERSION = 1
+CONTRACT_VERSION = 1
+DEFAULT_MAX_IDEMPOTENCY_ENTRIES = 10_000
+ALLOWED_CLIENT_OPERATIONS = frozenset({"get", "query", "insert", "update", "delete"})
+READ_ONLY_OPERATIONS = frozenset({"get", "query"})
+READ_WRITE_OPERATIONS = ALLOWED_CLIENT_OPERATIONS
 DB_MAGIC = b"CIPHERDB\x00\x02"
 FRAME_MAGIC = b"CDB2"
 FRAME_VERSION = 2
@@ -76,6 +90,30 @@ class CommitIndeterminate(StorageFailure):
 
 class PublicationIndeterminate(StorageFailure):
     """An artifact may already be atomically visible; inspect before retrying."""
+
+
+class DeadlineExceeded(CipherDBError):
+    """A transaction or context monotonic deadline expired before WAL commit."""
+
+
+class TransactionCancelled(CipherDBError):
+    """A transaction was cooperatively cancelled before WAL commit."""
+
+
+class InvalidAccessContext(CipherDBError, PermissionError):
+    """Access context is missing, forged, malformed, or unverified."""
+
+
+class ScopeViolation(CipherDBError, PermissionError):
+    """Operation or table is outside the verified access context scope."""
+
+
+class UnsupportedContract(CipherDBError):
+    """Requested client contract version is unsupported."""
+
+
+class IdempotencyExpired(Conflict):
+    """Idempotency key left the bounded retention window; inspect state."""
 
 
 class FaultInjector:
@@ -136,18 +174,26 @@ class Schema:
         if self.primary in self.unique:
             raise CatalogError("primary key must not be repeated as a unique constraint")
 
+    def _validate_field_value(self, name: str, field: Field, item: Any) -> None:
+        types = {"str": str, "int": int, "bool": bool, "float": (int, float)}
+        if item is None and field.nullable:
+            return
+        expected = types[field.kind]
+        if (not isinstance(item, expected)
+                or (field.kind in {"int", "float"} and isinstance(item, bool))):
+            raise InvalidRecord(f"field {name!r} must be {field.kind}")
+
     def validate(self, value: dict[str, Any]) -> None:
         if not isinstance(value, dict) or set(value) != set(self.fields):
             raise InvalidRecord("record fields do not match catalog")
-        types = {"str": str, "int": int, "bool": bool, "float": (int, float)}
         for name, field in self.fields.items():
-            item = value[name]
-            if item is None and field.nullable:
-                continue
-            expected = types[field.kind]
-            if (not isinstance(item, expected)
-                    or (field.kind in {"int", "float"} and isinstance(item, bool))):
-                raise InvalidRecord(f"field {name!r} must be {field.kind}")
+            self._validate_field_value(name, field, value[name])
+
+    def validate_patch(self, patch: dict[str, Any]) -> None:
+        if not isinstance(patch, dict) or set(patch) - set(self.fields) or self.primary in patch:
+            raise InvalidRecord("patch contains an unknown or primary-key field")
+        for name, item in patch.items():
+            self._validate_field_value(name, self.fields[name], item)
 
     def as_dict(self) -> dict[str, Any]:
         return {"name": self.name,
@@ -178,6 +224,14 @@ class Schema:
 
 def _valid_name(value: str) -> bool:
     return isinstance(value, str) and 0 < len(value) <= 128 and all(ch.isalnum() or ch in "_-" for ch in value)
+
+
+def _valid_operation_type(value: str) -> bool:
+    return isinstance(value, str) and 0 < len(value) <= 128 and all(ch.isalnum() or ch in "_-." for ch in value)
+
+
+def _valid_scope_part(value: str) -> bool:
+    return isinstance(value, str) and 0 < len(value) <= 128 and "\x1f" not in value
 
 
 def _canonical(value: Any) -> bytes:
@@ -255,35 +309,371 @@ class _OwnerLock:
                 self._held_paths.discard(self.key)
 
 
+@dataclass(frozen=True)
+class IdempotencyScope:
+    """Scoped idempotency key bound to tenant, workspace, principal, and op."""
+
+    organization: str
+    workspace: str
+    principal: str
+    operation_type: str
+    key: str
+
+    def __post_init__(self) -> None:
+        if not (_valid_scope_part(self.organization) and _valid_scope_part(self.workspace)
+                and _valid_scope_part(self.principal)):
+            raise InvalidRecord("idempotency scope requires valid organization, workspace, and principal")
+        if not _valid_operation_type(self.operation_type):
+            raise InvalidRecord("idempotency operation_type must be a bounded identifier")
+        if not isinstance(self.key, str) or not 1 <= len(self.key) <= 256 or "\x1f" in self.key:
+            raise InvalidRecord("idempotency key must contain 1..256 valid characters")
+
+    def as_tuple(self) -> tuple[str, str, str, str, str]:
+        return (self.organization, self.workspace, self.principal, self.operation_type, self.key)
+
+    def to_wal_string(self) -> str:
+        return _canonical({
+            "v": 1,
+            "org": self.organization,
+            "ws": self.workspace,
+            "principal": self.principal,
+            "op": self.operation_type,
+            "key": self.key,
+        }).decode("utf-8")
+
+    @classmethod
+    def from_wal_string(cls, raw: str) -> "IdempotencyScope":
+        try:
+            data = json.loads(raw)
+        except (TypeError, ValueError) as exc:
+            raise CorruptStore("malformed durable idempotency scope") from exc
+        if (not isinstance(data, dict)
+                or set(data) != {"v", "org", "ws", "principal", "op", "key"}
+                or data.get("v") != 1):
+            raise CorruptStore("malformed durable idempotency scope fields")
+        try:
+            return cls(
+                organization=data["org"],
+                workspace=data["ws"],
+                principal=data["principal"],
+                operation_type=data["op"],
+                key=data["key"],
+            )
+        except InvalidRecord as exc:
+            raise CorruptStore("invalid durable idempotency scope values") from exc
+
+
+class CancellationToken:
+    """Thread-safe cooperative cancellation signal checked before durable commit."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._cancelled = False
+        self._reason: str | None = None
+
+    def cancel(self, reason: str = "transaction cancelled") -> None:
+        if not isinstance(reason, str) or not reason:
+            reason = "transaction cancelled"
+        with self._lock:
+            if not self._cancelled:
+                self._cancelled = True
+                self._reason = reason
+
+    @property
+    def is_cancelled(self) -> bool:
+        with self._lock:
+            return self._cancelled
+
+    @property
+    def reason(self) -> str | None:
+        with self._lock:
+            return self._reason
+
+    def check(self) -> None:
+        with self._lock:
+            if self._cancelled:
+                raise TransactionCancelled(self._reason or "transaction cancelled")
+
+
+@dataclass(frozen=True)
+class DbAccessContext:
+    """Server-minted immutable database access context for one tenant scope."""
+
+    principal: str
+    session_id: str
+    organization: str
+    workspace: str
+    membership_revision: int
+    allowed_operations: frozenset[str]
+    allowed_tables: frozenset[str] | None
+    correlation_id: str
+    deadline_monotonic: float
+    cancellation: CancellationToken | None
+    _issuer_id: str
+    _seal: bytes
+
+
+class TrustedContextIssuer:
+    """Mints and verifies DbAccessContext instances within the central platform.
+
+    Python in-process encapsulation prevents accidental scope selection by
+    modular repositories and route handlers, but is NOT a security boundary
+    against arbitrary code execution in the same Python process.
+    """
+
+    def __init__(self) -> None:
+        self._issuer_id = secrets.token_hex(16)
+        self._secret = secrets.token_bytes(32)
+
+    @staticmethod
+    def _validate_inputs(
+        *,
+        principal: str,
+        session_id: str,
+        organization: str,
+        workspace: str,
+        membership_revision: int,
+        allowed_operations: frozenset[str],
+        allowed_tables: frozenset[str] | None,
+        correlation_id: str,
+        deadline_monotonic: float,
+        cancellation: CancellationToken | None,
+    ) -> None:
+        for label, value in (
+            ("principal", principal),
+            ("session_id", session_id),
+            ("organization", organization),
+            ("workspace", workspace),
+            ("correlation_id", correlation_id),
+        ):
+            if not _valid_scope_part(value):
+                raise InvalidAccessContext(f"{label} must be a non-empty bounded identifier")
+        if type(membership_revision) is not int or membership_revision < 1:
+            raise InvalidAccessContext("membership_revision must be a positive integer")
+        if (not isinstance(allowed_operations, frozenset) or not allowed_operations
+                or not allowed_operations.issubset(ALLOWED_CLIENT_OPERATIONS)):
+            raise InvalidAccessContext("allowed_operations must be a non-empty subset of client operations")
+        if allowed_tables is not None:
+            if (not isinstance(allowed_tables, frozenset) or not allowed_tables
+                    or any(not _valid_name(name) for name in allowed_tables)):
+                raise InvalidAccessContext("allowed_tables must be None or a non-empty frozenset of valid table names")
+        if (isinstance(deadline_monotonic, bool)
+                or not isinstance(deadline_monotonic, (int, float))
+                or not math.isfinite(float(deadline_monotonic))):
+            raise InvalidAccessContext("deadline_monotonic must be a finite monotonic timestamp")
+        if cancellation is not None and not isinstance(cancellation, CancellationToken):
+            raise InvalidAccessContext("cancellation must be a CancellationToken or None")
+
+    def _compute_seal(self, context_fields: dict[str, Any]) -> bytes:
+        payload = _canonical({"issuer": self._issuer_id, "fields": context_fields})
+        return hmac.new(self._secret, payload, hashlib.sha256).digest()
+
+    @staticmethod
+    def _canonical_fields(
+        *,
+        principal: str,
+        session_id: str,
+        organization: str,
+        workspace: str,
+        membership_revision: int,
+        allowed_operations: frozenset[str],
+        allowed_tables: frozenset[str] | None,
+        correlation_id: str,
+        deadline_monotonic: float,
+        cancellation: CancellationToken | None,
+    ) -> dict[str, Any]:
+        return {
+            "principal": principal,
+            "session_id": session_id,
+            "organization": organization,
+            "workspace": workspace,
+            "membership_revision": membership_revision,
+            "allowed_operations": sorted(allowed_operations),
+            "allowed_tables": sorted(allowed_tables) if allowed_tables is not None else None,
+            "correlation_id": correlation_id,
+            "deadline_monotonic": float(deadline_monotonic),
+            "cancellation_id": id(cancellation) if cancellation is not None else None,
+        }
+
+    def mint(
+        self,
+        *,
+        principal: str,
+        session_id: str,
+        organization: str,
+        workspace: str,
+        membership_revision: int,
+        correlation_id: str,
+        deadline_monotonic: float,
+        allowed_operations: frozenset[str] = READ_WRITE_OPERATIONS,
+        allowed_tables: frozenset[str] | None = None,
+        cancellation: CancellationToken | None = None,
+    ) -> DbAccessContext:
+        ops = frozenset(allowed_operations)
+        tables = frozenset(allowed_tables) if allowed_tables is not None else None
+        self._validate_inputs(
+            principal=principal,
+            session_id=session_id,
+            organization=organization,
+            workspace=workspace,
+            membership_revision=membership_revision,
+            allowed_operations=ops,
+            allowed_tables=tables,
+            correlation_id=correlation_id,
+            deadline_monotonic=deadline_monotonic,
+            cancellation=cancellation,
+        )
+        fields = self._canonical_fields(
+            principal=principal,
+            session_id=session_id,
+            organization=organization,
+            workspace=workspace,
+            membership_revision=membership_revision,
+            allowed_operations=ops,
+            allowed_tables=tables,
+            correlation_id=correlation_id,
+            deadline_monotonic=deadline_monotonic,
+            cancellation=cancellation,
+        )
+        seal = self._compute_seal(fields)
+        return DbAccessContext(
+            principal=principal,
+            session_id=session_id,
+            organization=organization,
+            workspace=workspace,
+            membership_revision=membership_revision,
+            allowed_operations=ops,
+            allowed_tables=tables,
+            correlation_id=correlation_id,
+            deadline_monotonic=float(deadline_monotonic),
+            cancellation=cancellation,
+            _issuer_id=self._issuer_id,
+            _seal=seal,
+        )
+
+    def verify(self, context: DbAccessContext) -> bool:
+        if not isinstance(context, DbAccessContext):
+            return False
+        if context._issuer_id != self._issuer_id or not isinstance(context._seal, bytes):
+            return False
+        try:
+            self._validate_inputs(
+                principal=context.principal,
+                session_id=context.session_id,
+                organization=context.organization,
+                workspace=context.workspace,
+                membership_revision=context.membership_revision,
+                allowed_operations=context.allowed_operations,
+                allowed_tables=context.allowed_tables,
+                correlation_id=context.correlation_id,
+                deadline_monotonic=context.deadline_monotonic,
+                cancellation=context.cancellation,
+            )
+            expected = self._compute_seal(self._canonical_fields(
+                principal=context.principal,
+                session_id=context.session_id,
+                organization=context.organization,
+                workspace=context.workspace,
+                membership_revision=context.membership_revision,
+                allowed_operations=context.allowed_operations,
+                allowed_tables=context.allowed_tables,
+                correlation_id=context.correlation_id,
+                deadline_monotonic=context.deadline_monotonic,
+                cancellation=context.cancellation,
+            ))
+        except (InvalidAccessContext, InvalidRecord, TypeError):
+            return False
+        return hmac.compare_digest(context._seal, expected)
+
+
 class Session:
+    """Legacy P1.1 test-only session; use CipherDBClient + ScopedSession in application code."""
+
     def __init__(self, db: "CipherDB", organization: str, workspace: str, principal: str):
-        if any(not part or "\x1f" in part for part in (organization, workspace, principal)):
+        if any(not _valid_scope_part(part) for part in (organization, workspace, principal)):
             raise PermissionError("invalid authenticated scope")
         self.db, self.organization, self.workspace, self.principal = db, organization, workspace, principal
 
-    def begin(self, idempotency_key: str | None = None) -> "Transaction":
+    def begin(
+        self,
+        idempotency_key: str | None = None,
+        *,
+        operation_type: str = "legacy_test_op",
+        deadline_monotonic: float | None = None,
+        cancellation: CancellationToken | None = None,
+        _pre_commit_verifier: Callable[[], None] | None = None,
+    ) -> "Transaction":
         self.db._ensure_open()
-        if idempotency_key is not None and (not idempotency_key or len(idempotency_key) > 256):
-            raise InvalidRecord("idempotency key must contain 1..256 characters")
-        return Transaction(self, idempotency_key)
+        scoped_idem: IdempotencyScope | None = None
+        if idempotency_key is not None:
+            scoped_idem = IdempotencyScope(
+                organization=self.organization,
+                workspace=self.workspace,
+                principal=self.principal,
+                operation_type=operation_type,
+                key=idempotency_key,
+            )
+            self.db._ensure_idempotency_not_expired(scoped_idem)
+        if deadline_monotonic is not None:
+            if (isinstance(deadline_monotonic, bool)
+                    or not isinstance(deadline_monotonic, (int, float))
+                    or not math.isfinite(float(deadline_monotonic))):
+                raise InvalidRecord("deadline_monotonic must be a finite number")
+            if time.monotonic() >= float(deadline_monotonic):
+                raise DeadlineExceeded("transaction deadline expired before begin")
+        if cancellation is not None:
+            if not isinstance(cancellation, CancellationToken):
+                raise InvalidRecord("cancellation must be a CancellationToken or None")
+            cancellation.check()
+        return Transaction(
+            self,
+            scoped_idem,
+            deadline_monotonic=float(deadline_monotonic) if deadline_monotonic is not None else None,
+            cancellation=cancellation,
+            _pre_commit_verifier=_pre_commit_verifier,
+        )
 
     def _prefix(self, table: str) -> str:
         return _scope_prefix(self.organization, self.workspace, table)
 
 
 class Transaction:
-    def __init__(self, session: Session, idem: str | None):
-        self.s, self.idem = session, idem
+    def __init__(
+        self,
+        session: Session,
+        idem: IdempotencyScope | None,
+        *,
+        deadline_monotonic: float | None = None,
+        cancellation: CancellationToken | None = None,
+        _pre_commit_verifier: Callable[[], None] | None = None,
+    ):
+        self.s, self.scoped_idem = session, idem
+        self.idem = idem.key if idem is not None else None
+        self.deadline_monotonic = deadline_monotonic
+        self.cancellation = cancellation
+        self._pre_commit_verifier = _pre_commit_verifier
         self.catalog_version = session.db.catalog_version
         self.reads: dict[str, int | None] = {}
         self.table_reads: dict[str, int] = {}
         self.writes: dict[str, dict[str, Any] | None] = {}
+        self.intended_ops: list[list[Any]] = []
         self.closed = False
+
+    def _check_budget(self) -> None:
+        if self.cancellation is not None and self.cancellation.is_cancelled:
+            self.closed = True
+            self.writes.clear()
+            raise TransactionCancelled(self.cancellation.reason or "transaction cancelled")
+        if self.deadline_monotonic is not None and time.monotonic() >= self.deadline_monotonic:
+            self.closed = True
+            self.writes.clear()
+            raise DeadlineExceeded("transaction monotonic deadline exceeded")
 
     def _active(self) -> None:
         if self.closed:
             raise CipherDBError("transaction is closed")
         self.s.db._ensure_open()
+        self._check_budget()
 
     def _key(self, table: str, key: Any) -> str:
         if not _valid_name(table) or not isinstance(key, (str, int)) or isinstance(key, bool):
@@ -301,22 +691,34 @@ class Transaction:
             self.reads.setdefault(physical, item[1] if item else None)
             return dict(item[0]) if item else None
 
-    def insert(self, table: str, record: dict[str, Any]) -> None:
+    def insert(self, table: str, record: dict[str, Any]) -> Any:
         self._active()
         schema = self.s.db.schema(table)
         schema.validate(record)
-        physical = self._key(table, record[schema.primary])
-        if self.idem and self.idem in self.s.db.idempotency:
+        pk = record[schema.primary]
+        physical = self._key(table, pk)
+        op = ["insert", table, dict(record)]
+        if self.scoped_idem is not None and self.s.db._is_idempotency_known(self.scoped_idem):
             self.writes[physical] = dict(record)
-            return
-        if self.get(table, record[schema.primary]) is not None:
+            self.intended_ops.append(op)
+            return pk
+        if self.get(table, pk) is not None:
             raise ConstraintViolation("primary key already exists")
         self.writes[physical] = dict(record)
+        self.intended_ops.append(op)
+        return pk
 
     def update(self, table: str, key: Any, expected_revision: int, patch: dict[str, Any]) -> None:
         self._active()
+        if type(expected_revision) is not int or expected_revision < 0:
+            raise InvalidRecord("expected_revision must be a non-negative integer")
         schema = self.s.db.schema(table)
         physical = self._key(table, key)
+        schema.validate_patch(patch)
+        op = ["update", table, key, expected_revision, dict(patch)]
+        if self.scoped_idem is not None and self.s.db._is_idempotency_known(self.scoped_idem):
+            self.intended_ops.append(op)
+            return
         old = self.get(table, key)
         with self.s.db.lock:
             item = self.s.db.rows.get(physical)
@@ -324,27 +726,35 @@ class Transaction:
             if (old is None or (pending_insert and expected_revision != 0)
                     or (not pending_insert and (item is None or item[1] != expected_revision))):
                 raise Conflict("missing record or stale revision")
-            if set(patch) - set(schema.fields) or schema.primary in patch:
-                raise InvalidRecord("patch contains an unknown or primary-key field")
             old.update(patch)
             schema.validate(old)
             self.writes[physical] = old
+            self.intended_ops.append(op)
 
     def delete(self, table: str, key: Any, expected_revision: int) -> None:
         self._active()
+        if type(expected_revision) is not int or expected_revision < 0:
+            raise InvalidRecord("expected_revision must be a non-negative integer")
+        self.s.db.schema(table)
         physical = self._key(table, key)
+        op = ["delete", table, key, expected_revision]
+        if self.scoped_idem is not None and self.s.db._is_idempotency_known(self.scoped_idem):
+            self.intended_ops.append(op)
+            return
         with self.s.db.lock:
             if physical in self.writes:
                 if self.writes[physical] is None:
                     raise Conflict("record is already deleted in this transaction")
                 if self.reads.get(physical) is None:
                     self.writes.pop(physical)  # insert then delete has no persistent effect
+                    self.intended_ops.append(op)
                     return
             item = self.s.db.rows.get(physical)
             if item is None or item[1] != expected_revision:
                 raise Conflict("missing record or stale revision")
             self.reads.setdefault(physical, item[1])
             self.writes[physical] = None
+            self.intended_ops.append(op)
 
     def query(self, table: str, field: str, value: Any, limit: int = 100) -> list[dict[str, Any]]:
         self._active()
@@ -375,18 +785,204 @@ class Transaction:
         return self.s.db._commit(self)
 
     def abort(self) -> None:
-        self._active()
+        if self.closed:
+            raise CipherDBError("transaction is closed")
+        self.s.db._ensure_open()
         self.closed = True
         self.writes.clear()
 
 
+class _CombinedCancellation(CancellationToken):
+    """Links a context cancellation token and an optional per-tx token."""
+
+    def __init__(self, primary: CancellationToken | None, secondary: CancellationToken | None) -> None:
+        super().__init__()
+        self._primary = primary
+        self._secondary = secondary
+
+    @property
+    def is_cancelled(self) -> bool:
+        return ((self._primary is not None and self._primary.is_cancelled)
+                or (self._secondary is not None and self._secondary.is_cancelled)
+                or super().is_cancelled)
+
+    @property
+    def reason(self) -> str | None:
+        if self._primary is not None and self._primary.is_cancelled:
+            return self._primary.reason
+        if self._secondary is not None and self._secondary.is_cancelled:
+            return self._secondary.reason
+        return super().reason
+
+    def check(self) -> None:
+        if self._primary is not None:
+            self._primary.check()
+        if self._secondary is not None:
+            self._secondary.check()
+        super().check()
+
+
+class ScopedTransaction:
+    """Application-facing transaction bound to a verified DbAccessContext."""
+
+    def __init__(self, session: "ScopedSession", tx: Transaction) -> None:
+        self._session = session
+        self._tx = tx
+
+    def _authorize_op(self, operation: str, table: str) -> None:
+        ctx = self._session.context
+        if operation not in ctx.allowed_operations:
+            raise ScopeViolation(f"operation {operation!r} is not permitted by access context")
+        if ctx.allowed_tables is not None and table not in ctx.allowed_tables:
+            raise ScopeViolation(f"table {table!r} is outside access context table scope")
+
+    def get(self, table: str, key: Any) -> dict[str, Any] | None:
+        self._authorize_op("get", table)
+        return self._tx.get(table, key)
+
+    def insert(self, table: str, record: dict[str, Any]) -> Any:
+        self._authorize_op("insert", table)
+        return self._tx.insert(table, record)
+
+    def update(self, table: str, key: Any, expected_revision: int, patch: dict[str, Any]) -> None:
+        self._authorize_op("update", table)
+        self._tx.update(table, key, expected_revision, patch)
+
+    def delete(self, table: str, key: Any, expected_revision: int) -> None:
+        self._authorize_op("delete", table)
+        self._tx.delete(table, key, expected_revision)
+
+    def query(self, table: str, field: str, value: Any, limit: int = 100) -> list[dict[str, Any]]:
+        self._authorize_op("query", table)
+        return self._tx.query(table, field, value, limit)
+
+    def commit(self) -> dict[str, Any]:
+        return self._tx.commit()
+
+    def abort(self) -> None:
+        self._tx.abort()
+
+
+class ScopedSession:
+    """Application-facing session pinned to one verified organization and workspace."""
+
+    def __init__(self, client: "CipherDBClient", context: DbAccessContext, inner: Session) -> None:
+        self._client = client
+        self._context = context
+        self._inner = inner
+
+    @property
+    def context(self) -> DbAccessContext:
+        return self._context
+
+    def begin(
+        self,
+        *,
+        deadline_monotonic: float | None = None,
+        cancellation: CancellationToken | None = None,
+        idempotency_key: str | None = None,
+        operation_type: str | None = None,
+    ) -> ScopedTransaction:
+        self._client._verify_context_runtime(self._context)
+        if idempotency_key is not None and operation_type is None:
+            raise InvalidRecord("operation_type is required when idempotency_key is provided")
+        if operation_type is not None and idempotency_key is None:
+            raise InvalidRecord("idempotency_key is required when operation_type is provided")
+        effective_deadline = self._context.deadline_monotonic
+        if deadline_monotonic is not None:
+            if (isinstance(deadline_monotonic, bool)
+                    or not isinstance(deadline_monotonic, (int, float))
+                    or not math.isfinite(float(deadline_monotonic))):
+                raise InvalidRecord("deadline_monotonic must be a finite number")
+            effective_deadline = min(effective_deadline, float(deadline_monotonic))
+        if cancellation is not None and not isinstance(cancellation, CancellationToken):
+            raise InvalidRecord("cancellation must be a CancellationToken or None")
+        combined_cancel = _CombinedCancellation(self._context.cancellation, cancellation)
+        tx = self._inner.begin(
+            idempotency_key=idempotency_key,
+            operation_type=operation_type or "unkeyed_op",
+            deadline_monotonic=effective_deadline,
+            cancellation=combined_cancel,
+            _pre_commit_verifier=lambda: self._client._verify_membership(self._context),
+        )
+        return ScopedTransaction(self, tx)
+
+
+class CipherDBClient:
+    """Narrow application-facing client boundary over one owned CipherDB instance.
+
+    Repositories and route handlers receive this client (or an already-opened
+    ScopedSession) rather than the raw CipherDB engine or TrustedContextIssuer.
+    Python in-process encapsulation is not a boundary against arbitrary code
+    execution in the same interpreter process.
+    """
+
+    def __init__(
+        self,
+        db: "CipherDB",
+        issuer: TrustedContextIssuer,
+        *,
+        membership_verifier: Callable[[DbAccessContext], bool] | None = None,
+    ) -> None:
+        if not isinstance(db, CipherDB):
+            raise TypeError("db must be a CipherDB owner instance")
+        if not isinstance(issuer, TrustedContextIssuer):
+            raise TypeError("issuer must be a TrustedContextIssuer")
+        self._db = db
+        self._issuer = issuer
+        self._membership_verifier = membership_verifier
+
+    def _verify_membership(self, context: DbAccessContext) -> None:
+        if self._membership_verifier is not None and not self._membership_verifier(context):
+            raise ScopeViolation("membership or authorization context is no longer valid")
+
+    def _verify_context_runtime(self, context: DbAccessContext) -> None:
+        if not self._issuer.verify(context):
+            raise InvalidAccessContext("unverified or tampered DbAccessContext")
+        self._db._ensure_open()
+        if context.cancellation is not None:
+            context.cancellation.check()
+        if time.monotonic() >= context.deadline_monotonic:
+            raise DeadlineExceeded("access context deadline expired")
+        self._verify_membership(context)
+
+    def open(self, context: DbAccessContext, contract_version: int = CONTRACT_VERSION) -> ScopedSession:
+        if type(contract_version) is not int or contract_version != CONTRACT_VERSION:
+            raise UnsupportedContract(f"unsupported client contract version {contract_version!r}")
+        self._verify_context_runtime(context)
+        inner = Session(self._db, context.organization, context.workspace, context.principal)
+        return ScopedSession(self, context, inner)
+
+    def health_state(self) -> dict[str, Any]:
+        """Safe readiness metadata; never exposes paths, credentials, or tenant rows."""
+        return {
+            "open": self._db.state == "open",
+            "state": self._db.state,
+            "catalog_version": self._db.catalog_version,
+            "sequence": self._db.sequence,
+            "owner_mode": "single-writable-owner",
+            "contract_version": CONTRACT_VERSION,
+            "idempotency_retention": self._db.idempotency_state,
+        }
+
+
 class CipherDB:
-    def __init__(self, directory: Path, *, faults: FaultInjector | None = None):
+    def __init__(
+        self,
+        directory: Path,
+        *,
+        faults: FaultInjector | None = None,
+        max_idempotency_entries: int = DEFAULT_MAX_IDEMPOTENCY_ENTRIES,
+    ):
+        if type(max_idempotency_entries) is not int or max_idempotency_entries < 1:
+            raise InvalidRecord("max_idempotency_entries must be a positive integer")
         self.directory = Path(directory)
         self.directory.mkdir(parents=True, exist_ok=True)
         self.path = self.directory / "cipherdb.wal"
         self.lock_path = self.directory / "cipherdb.lock"
         self.faults = faults
+        self.max_idempotency_entries = max_idempotency_entries
+        self._max_idempotency_tombstones = max(max_idempotency_entries * 4, 64)
         self.lock = threading.RLock()
         self.schemas: dict[str, Schema] = {}
         self.rows: dict[str, tuple[dict[str, Any], int]] = {}
@@ -397,7 +993,10 @@ class CipherDB:
         self.sequence = 0
         self.revision = 0
         self.next_txid = 1
-        self.idempotency: dict[str, tuple[str, dict[str, Any]]] = {}
+        self.idempotency: dict[tuple[str, str, str, str, str], tuple[str, dict[str, Any], int]] = {}
+        self._idempotency_tombstones: dict[bytes, int] = {}
+        self.idempotency_evicted_before_sequence = 0
+        self.idempotency_evicted_count = 0
         self.recovery_actions: list[str] = []
         self.state = "opening"
         self._owner = _OwnerLock(self.lock_path)
@@ -410,6 +1009,53 @@ class CipherDB:
         except BaseException:
             self._owner.close()
             raise
+
+    @property
+    def idempotency_state(self) -> dict[str, int]:
+        with self.lock:
+            return {
+                "max_entries": self.max_idempotency_entries,
+                "retained_entries": len(self.idempotency),
+                "evicted_count": self.idempotency_evicted_count,
+                "evicted_before_sequence": self.idempotency_evicted_before_sequence,
+                "tombstone_entries": len(self._idempotency_tombstones),
+                "tombstone_capacity": self._max_idempotency_tombstones,
+            }
+
+    @staticmethod
+    def _tombstone_key(scope: IdempotencyScope) -> bytes:
+        return hashlib.sha256(_canonical(list(scope.as_tuple()))).digest()
+
+    def _is_idempotency_known(self, scope: IdempotencyScope) -> bool:
+        with self.lock:
+            return scope.as_tuple() in self.idempotency
+
+    def _ensure_idempotency_not_expired(self, scope: IdempotencyScope) -> None:
+        with self.lock:
+            tkey = self._tombstone_key(scope)
+            if scope.as_tuple() not in self.idempotency and tkey in self._idempotency_tombstones:
+                raise IdempotencyExpired(
+                    "idempotency key is outside the bounded retention window; inspect state before retrying"
+                )
+
+    def _record_idempotency(
+        self, scope: IdempotencyScope, digest: str, receipt: dict[str, Any]
+    ) -> None:
+        scope_key = scope.as_tuple()
+        tkey = self._tombstone_key(scope)
+        self._idempotency_tombstones.pop(tkey, None)
+        self.idempotency[scope_key] = (digest, dict(receipt), int(receipt["sequence"]))
+        while len(self.idempotency) > self.max_idempotency_entries:
+            oldest_key = next(iter(self.idempotency))
+            _, _, evicted_seq = self.idempotency.pop(oldest_key)
+            self.idempotency_evicted_before_sequence = max(
+                self.idempotency_evicted_before_sequence, evicted_seq
+            )
+            self.idempotency_evicted_count += 1
+            evicted_tkey = hashlib.sha256(_canonical(list(oldest_key))).digest()
+            self._idempotency_tombstones[evicted_tkey] = evicted_seq
+            while len(self._idempotency_tombstones) > self._max_idempotency_tombstones:
+                self._idempotency_tombstones.pop(next(iter(self._idempotency_tombstones)))
 
     def _ensure_open(self) -> None:
         if self.state == "recovery_required":
@@ -440,6 +1086,12 @@ class CipherDB:
     @classmethod
     def authenticated_session(cls, db: "CipherDB", principal: str, org: str, workspace: str,
                               membership_resolver: Callable[[str, str, str], bool]) -> Session:
+        """TEST-ONLY P1.1 HOOK: do not call from application repositories or route handlers.
+
+        Production application code must mint a DbAccessContext via TrustedContextIssuer
+        after server-side authentication/authorization and open a ScopedSession via
+        CipherDBClient.open(context, CONTRACT_VERSION).
+        """
         db._ensure_open()
         if not principal or not membership_resolver(principal, org, workspace):
             raise PermissionError("authenticated membership required")
@@ -585,14 +1237,30 @@ class CipherDB:
 
     def _commit(self, tx: Transaction) -> dict[str, Any]:
         self._ensure_open()
-        digest = hashlib.sha256(_canonical(tx.writes)).hexdigest()
+        tx._check_budget()
+        digest = (
+            hashlib.sha256(_canonical({"op": tx.scoped_idem.operation_type, "ops": tx.intended_ops})).hexdigest()
+            if tx.scoped_idem is not None
+            else None
+        )
         with self.lock:
-            if tx.idem and tx.idem in self.idempotency:
-                old_digest, receipt = self.idempotency[tx.idem]
-                if old_digest != digest:
-                    raise ConstraintViolation("idempotency key reused with different operation")
-                tx.closed = True
-                return dict(receipt)
+            tx._check_budget()
+            if tx._pre_commit_verifier is not None:
+                try:
+                    tx._pre_commit_verifier()
+                except BaseException:
+                    tx.closed = True
+                    tx.writes.clear()
+                    raise
+            if tx.scoped_idem is not None:
+                self._ensure_idempotency_not_expired(tx.scoped_idem)
+                scope_key = tx.scoped_idem.as_tuple()
+                if scope_key in self.idempotency:
+                    old_digest, receipt, _ = self.idempotency[scope_key]
+                    if old_digest != digest:
+                        raise ConstraintViolation("idempotency key reused with different operation")
+                    tx.closed = True
+                    return dict(receipt)
             self._validate_reads(tx)
             for key, value in tx.writes.items():
                 if value is not None:
@@ -601,7 +1269,7 @@ class CipherDB:
             for schema in self.schemas.values():
                 self._validate_unique(schema, {key: value for key, value in tx.writes.items()
                     if key.split("\x1f", 3)[2] == schema.name})
-            receipt = self._commit_internal(tx.writes, None, "transaction", tx.idem, digest)
+            receipt = self._commit_internal_locked(tx.writes, None, "transaction", tx.scoped_idem, digest)
             tx.closed = True
             return receipt
 
@@ -621,19 +1289,20 @@ class CipherDB:
 
     def _commit_internal(self, operations: dict[str, dict[str, Any] | None],
                          catalog: dict[str, Any] | None, label: str,
-                         idempotency_key: str | None = None,
+                         idempotency_scope: IdempotencyScope | None = None,
                          digest: str | None = None) -> dict[str, Any]:
         with self.lock:
-            return self._commit_internal_locked(operations, catalog, label, idempotency_key, digest)
+            return self._commit_internal_locked(operations, catalog, label, idempotency_scope, digest)
 
     def _commit_internal_locked(self, operations: dict[str, dict[str, Any] | None],
                          catalog: dict[str, Any] | None, label: str,
-                         idempotency_key: str | None = None,
+                         idempotency_scope: IdempotencyScope | None = None,
                          digest: str | None = None) -> dict[str, Any]:
         self._ensure_open()
         txid, ops_seq = self.next_txid, self.sequence + 1
+        idem_wal = idempotency_scope.to_wal_string() if idempotency_scope is not None else None
         payload = {"txid": txid, "operations": operations, "catalog": catalog,
-                   "idempotency": idempotency_key, "digest": digest}
+                   "idempotency": idem_wal, "digest": digest}
         self._crash(f"{label}_before_write")
         try:
             self._append(OPS, ops_seq, payload, "operation_write")
@@ -664,8 +1333,8 @@ class CipherDB:
         self.revision += 1
         receipt = {"sequence": self.sequence, "durability": "fsync-completed",
                    "catalog_version": self.catalog_version}
-        if idempotency_key:
-            self.idempotency[idempotency_key] = (digest or "", receipt)
+        if idempotency_scope is not None:
+            self._record_idempotency(idempotency_scope, digest or "", receipt)
         if label == "catalog_create":
             self._crash("catalog_committed")
         return receipt
@@ -774,7 +1443,9 @@ class CipherDB:
                         or (value["digest"] is not None and (len(value["digest"]) != 64
                             or any(ch not in "0123456789abcdef" for ch in value["digest"])) )):
                     raise CorruptStore(f"invalid or duplicate operation transaction at byte {start}")
-                pending[txid] = (seq, value, start)
+                parsed_scope = (IdempotencyScope.from_wal_string(value["idempotency"])
+                                if value["idempotency"] is not None else None)
+                pending[txid] = (seq, value, parsed_scope, start)
                 last_txid = txid
                 self.next_txid = max(self.next_txid, txid + 1)
             elif kind == COMMIT:
@@ -783,7 +1454,7 @@ class CipherDB:
                 txid = value.get("txid")
                 if txid not in pending or pending[txid][0] != value.get("ops_sequence"):
                     raise CorruptStore(f"orphan commit marker at byte {start}")
-                _, transaction, _ = pending.pop(txid)
+                _, transaction, parsed_scope, _ = pending.pop(txid)
                 catalog = transaction.get("catalog")
                 if catalog is not None:
                     if (not isinstance(catalog, dict) or type(catalog.get("catalog_version")) is not int
@@ -791,11 +1462,10 @@ class CipherDB:
                         raise CorruptStore("catalog version is not contiguous")
                     self._apply_catalog(catalog)
                 self._apply(transaction["operations"], seq)
-                idem = transaction.get("idempotency")
-                if idem:
-                    self.idempotency[idem] = (transaction["digest"],
-                        {"sequence": seq, "durability": "fsync-completed",
-                         "catalog_version": self.catalog_version})
+                receipt = {"sequence": seq, "durability": "fsync-completed",
+                           "catalog_version": self.catalog_version}
+                if parsed_scope is not None:
+                    self._record_idempotency(parsed_scope, transaction["digest"], receipt)
                 self.revision += 1
                 self.sequence = seq
                 self.next_txid = max(self.next_txid, txid + 1)
@@ -953,7 +1623,8 @@ class CipherDB:
 
     @classmethod
     def restore(cls, snapshot: Path, destination: Path, *,
-                faults: FaultInjector | None = None) -> "CipherDB":
+                faults: FaultInjector | None = None,
+                max_idempotency_entries: int = DEFAULT_MAX_IDEMPOTENCY_ENTRIES) -> "CipherDB":
         snapshot, destination = Path(snapshot), Path(destination)
         if destination.exists():
             raise FileExistsError(destination)
@@ -999,7 +1670,7 @@ class CipherDB:
             finally:
                 os.close(fd)
             cls._fsync_directory(stage)
-            verified = cls(stage)
+            verified = cls(stage, max_idempotency_entries=max_idempotency_entries)
             try:
                 if (verified.sequence != manifest.get("sequence")
                         or verified.catalog_version != manifest.get("catalog_version")
@@ -1018,7 +1689,7 @@ class CipherDB:
                 cls._fsync_directory(destination.parent)
             except OSError as exc:
                 raise PublicationIndeterminate(f"restore is published but parent directory sync failed: {exc}") from exc
-            return cls(destination)
+            return cls(destination, max_idempotency_entries=max_idempotency_entries)
         except BaseException as exc:
             # A hard process exit leaves a clearly named staging directory. Normal
             # failures remove it; it is never mistaken for the requested destination.
