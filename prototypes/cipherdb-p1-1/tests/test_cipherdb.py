@@ -26,7 +26,7 @@ def make_db(path):
 
 def session(db, org="org-a", ws="space-a", principal="alice"):
     return CipherDB.authenticated_session(db, principal, org, ws,
-        lambda p, o, w: p == "alice" and o in ("org-a", "org-b") and w.startswith("space-"))
+        lambda p, o, w: p in ("alice", "bob") and o in ("org-a", "org-b") and w.startswith("space-"))
 
 
 def insert(sess, ident="u1", email="a@example.test"):
@@ -137,6 +137,43 @@ class CipherDBTests(unittest.TestCase):
         self.assertEqual(other.begin().get("users", "u1")["id"], "u1")
         with self.assertRaises(PermissionError):
             CipherDB.authenticated_session(self.db, "alice", "org-b", "space-b", lambda *_: False)
+
+    def test_multiple_tenant_sessions_share_one_owner_under_concurrent_requests(self):
+        sessions = [self.s, session(self.db, "org-b", "space-b", "bob")]
+        barrier = threading.Barrier(4)
+        failures = []
+
+        def writer(client_id):
+            tenant_session = sessions[client_id // 2]
+            barrier.wait(timeout=5)
+            try:
+                for row_id in range(20):
+                    ident = f"shared-{client_id % 2}-{row_id}"
+                    tx = tenant_session.begin(f"request-{client_id}-{row_id}")
+                    tx.insert("users", {"id": ident,
+                        "email": f"{tenant_session.organization}-{client_id}-{row_id}@e.test",
+                        "age": row_id, "active": True})
+                    tx.commit()
+            except Exception as exc:
+                failures.append(exc)
+
+        threads = [threading.Thread(target=writer, args=(client_id,)) for client_id in range(4)]
+        owner = self.db
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=15)
+
+        self.assertFalse([thread for thread in threads if thread.is_alive()], "concurrent writers did not finish")
+        self.assertEqual(failures, [])
+        self.assertIs(self.db, owner)
+        for tenant_session in sessions:
+            rows = tenant_session.begin().query("users", "active", True, limit=1000)
+            self.assertEqual(len(rows), 40)
+            self.assertEqual(len({row["id"] for row in rows}), 40)
+            self.assertIsNone(tenant_session.begin().get("users", "u1" if tenant_session.organization == "org-b" else "missing"))
+        self.assertEqual(self.db.owner_state["mode"], "single-writable-owner")
+        self.assertTrue(self.db.check_integrity()["ok"])
 
     def test_concurrent_unique_key_race(self):
         barrier = threading.Barrier(2)

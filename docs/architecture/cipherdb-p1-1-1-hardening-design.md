@@ -50,4 +50,4 @@ No Forge or vector behavior is added. The versioned catalog can describe future 
 
 ## Remaining decisions
 
-Production owner decisions remain open for: format compatibility/migration from prototypes, library versus supervised process, fsync policy and machine-loss guarantee, catalog/checkpoint format, isolation/performance trade-off, supported filesystems, backup encryption/retention, and exact Mac ARM64 release matrix. This prototype does not establish those decisions.
+Production owner decisions remain open for: format compatibility/migration from prototypes, approval of the P1.1.2 in-process owner recommendation and one-platform-worker assumption, whether later workload evidence warrants a supervised IPC service, fsync policy and machine-loss guarantee, catalog/checkpoint format, isolation/performance trade-off, supported filesystems, backup encryption/retention, and exact Mac ARM64 release matrix. This prototype does not establish those decisions.

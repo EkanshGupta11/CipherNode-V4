@@ -1,26 +1,26 @@
 # System architecture
 
-**Status:** proposed re-baseline, not implemented. Primary product is a multi-tenant web platform. The architecture is a modular monolith control plane plus cross-platform native Device Node clients and an integrated product-owned CipherDB engine.
+**Status:** proposed architecture; central host boundary specified in P1.1.2 but not implemented. Primary product is a multi-tenant web platform. The architecture is a headless modular-monolith control plane plus cross-platform native Device Node clients and integrated product-owned CipherDB.
 
 ## System shape
 
 ```text
-Browser (React + TypeScript; declared supported browser matrix)
+Browser on Windows/macOS/Linux (React + TypeScript; browser matrix to be declared)
         │ HTTPS + authenticated versioned API/event stream
         ▼
-Central platform (Python/FastAPI modular monolith)
+Headless central platform (Python/FastAPI modular monolith; macOS ARM64 initial host target)
   identity/tenants/workspaces • policy • conversations • orchestration
   pairing/device registry • audit • jobs • application modules
         │ trusted internal typed client
         ▼
-CipherDB (integrated product-owned engine; no external DB fallback)
+CipherDB (integrated product-owned engine, one process owner; no external DB fallback)
 
 Browser request → platform policy/router → authenticated outbound Device Node session
                                      Device Node → local Ollama/models/files/GPU
                                      Device Node → scoped OS capabilities (later)
 ```
 
-Browser is primary UI; no Tauri shell is assumed. Device Node is required for local capabilities and runs on Windows, macOS and Linux from the beginning of product scope. A separate desktop UI wrapper is optional and requires a separate decision. Platform-to-node control uses an authenticated outbound channel opened by the node; no arbitrary inbound remote-control ports. The central platform cannot enumerate arbitrary local paths, launch arbitrary shell commands or acquire broad desktop access.
+The browser is the primary UI; ordinary use requires no native GUI, monitor, interactive desktop session, or Device Node. The central host runs headlessly as a background service and serves users over authenticated HTTPS. Device Node is optional for local capabilities and runs on Windows, macOS and Linux as those targets are implemented and tested. A separate desktop UI wrapper is not required. Platform-to-node control uses an authenticated outbound channel opened by the node; no arbitrary inbound remote-control ports. The central platform cannot enumerate arbitrary local paths, launch arbitrary shell commands or acquire broad desktop access.
 
 ## Modular monolith boundaries
 
@@ -32,7 +32,7 @@ One central platform application/deployment unit contains API/composition, ident
 - Device Node → platform: outbound mutually authenticated/device-bound session; pair/approve/rotate/revoke identity; per-device short-lived scoped capability grants; heartbeat and command IDs; request/response/event correlation and cancellation.
 - Platform → device: messages only on the node's authenticated outbound session. Each operation names capability, tenant/workspace/principal, resource handle, scope, expiry and budget. Node validates local policy and user consent. Never offer arbitrary filesystem path or shell RPC.
 - Node → local Ollama: local configured endpoint, discovery and capability negotiation. Never assume model IDs/capability by name; never expose the Ollama management API remotely.
-- Platform → CipherDB: typed client API, authorized tenant context and bounded operations. Browser and Device Node never receive DB credentials or raw DB protocol access.
+- Platform → CipherDB: one in-process typed client instance is recommended for P1.2; authorized tenant context and bounded operations. The database directory is private to the central service identity. Browser and Device Node never receive DB credentials, file paths, or raw DB protocol access. Do not let independent application workers open the same directory.
 - Device-local files/models/cache remain on device unless the user explicitly selects an upload/sync operation with clear destination and policy.
 
 ## Data ownership principles
@@ -43,7 +43,7 @@ Device Node owns local model inventory/runtime facts, local file bytes, scoped f
 
 ## Compatibility and implementation state
 
-No target OS, browser, Device Node framework, central Python version, API protocol, CipherDB format or dependency versions are pinned. No compatibility or runtime test has been run. Cross-platform/browser support is required from the start and must be proven for each declared matrix. Tauri is not the primary UI direction. Existing documentation references to PostgreSQL/pgvector are superseded by this re-baseline; CipherDB is required and is not yet implemented.
+Server OS, browser-client OS, and optional Device Node OS are separate compatibility dimensions. macOS ARM64 is the initial central-server target; Linux is a server architecture target; Windows is the current development and validation host. Windows/macOS/Linux browsers accessing a Mac-hosted instance are client compatibility cases, not server OS support claims. No browser or central-server compatibility is verified here; Device Node is optional and not implemented. See `p1-1-2-central-host-and-db-owner.md` for the recommended one-process owner and headless lifecycle, and `cipherdb-client-boundary.md` for the trusted access contract. No Python runtime, API protocol, CipherDB production format or dependency versions are pinned. Tauri is not the primary UI direction. External databases remain prohibited.
 
 ## Growing repository layout
 

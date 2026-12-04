@@ -1,0 +1,37 @@
+name: CipherDB prototype (Windows)
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cipherdb-tests:
+    name: Experimental CipherDB tests on Windows
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+
+      - name: Record runner versions
+        run: |
+          python --version
+          python -c "import platform; print(platform.platform()); print(platform.machine())"
+
+      - name: Compile prototype and tests
+        run: >-
+          python -m py_compile prototypes/cipherdb-p1-1/cipherdb.py
+          prototypes/cipherdb-p1-1/bench.py
+          prototypes/cipherdb-p1-1/tests/test_cipherdb.py
+
+      - name: Run isolated CipherDB prototype suite
+        run: python -m unittest discover -s prototypes/cipherdb-p1-1/tests -v

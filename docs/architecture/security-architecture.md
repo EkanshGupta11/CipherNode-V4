@@ -22,6 +22,12 @@ Organizations, users, workspaces, memberships, Admin/Researcher/Analyst roles, i
 
 JWT/session issuer, browser cookie/token model, MFA/SSO, signing-key custody, refresh rotation, device certificates/keys, pair confirmation and recovery are unresolved. Central web session should favor secure HttpOnly cookie protections if browser architecture permits; this remains a recommendation pending design review.
 
+## Central host and CipherDB ownership
+
+The central host runs headlessly under a dedicated service identity. Its browser/API listener exposes only the authenticated application API over configured HTTPS; CipherDB is not a network listener. Under the P1.1.2 recommendation, one central platform process creates and owns the CipherDB instance and private data directory. Browser handlers, domain modules, background jobs and workers receive only typed repository operations; no independently started worker opens the database files. The DB access context is minted only after server-side authentication plus current organization/workspace/resource authorization. Browser tenant IDs remain untrusted selectors. `CipherDB.authenticated_session` in the prototype accepts a test resolver and is not production authentication.
+
+If later evidence justifies a separate engine process, use a distinct OS identity where practical, a local-only authenticated pipe/socket, bounded versioned requests, and explicit readiness/recovery/shutdown handling. Never expose a raw DB endpoint to the LAN. This option is not implemented or selected for production. Headless service startup, TLS termination, secret/key storage, launchd/systemd hardening and service account permissions remain requirements, not tested controls. See `p1-1-2-central-host-and-db-owner.md` and `cipherdb-client-boundary.md`.
+
 ## Device capability model
 
 Capabilities are individually named (e.g., model discovery/generation, selected file handle read, screen capture, bounded execution), scoped to device + tenant/user + resource, action, limits and expiry. Grant issuance/revocation is audited. Node validates grants locally and may require fresh local confirmation. Do not expose general-purpose shell, path traversal, arbitrary process execution or directory enumeration. The server routes structured actions; node decides whether its current consent/grant permits them.

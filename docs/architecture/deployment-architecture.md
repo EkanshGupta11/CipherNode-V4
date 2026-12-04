@@ -1,6 +1,6 @@
 # Deployment architecture
 
-Proposed profiles share browser client, Python/FastAPI modular central platform, integrated CipherDB, outbound authenticated Device Nodes and tenant-aware authorization. No deployment artifact or compatibility matrix exists yet.
+Proposed profiles share a browser client, headless Python/FastAPI modular central platform, integrated product-owned CipherDB, optional outbound-authenticated Device Nodes and tenant-aware authorization. No deployment artifact exists. Compatibility is tracked separately for central server OS, browser client OS/browser, and optional Device Node OS; none is inferred from another.
 
 ## Hosted multi-tenant profile
 
@@ -8,11 +8,11 @@ Operator runs central web/API control plane and CipherDB as one managed product 
 
 ## Self-hosted multi-tenant profile
 
-Organization operates the same central modules and integrated CipherDB in its own environment; users access browser UI through its declared network boundary. Device Nodes connect outbound to the configured self-hosted endpoint. Model/assets may be provisioned locally or on-device. Tenant and user management is still foundational; self-hosted does not mean single-user. Package includes CipherDB and admin diagnostics/backup/restore. No PostgreSQL/SQLite or customer-managed DB fallback.
+The organization runs the central host headlessly as a background service on a Mac mini or Mac Studio (macOS ARM64 is the initial server target). No monitor, GUI session, or user desktop login is required. The integrated CipherDB directory is owned by exactly one central process and is never shared with browser clients or independent workers. Users access the same browser application from Windows, macOS or Linux clients over authenticated HTTPS; those client operating systems do not imply corresponding server support. The host can serve multiple organizations/users. The optional Device Node is installed only for local model/hardware/file capabilities. No PostgreSQL/SQLite or customer-managed DB fallback.
 
 ## Device Node profile
 
-Native, cross-platform node runs on Windows, macOS and Linux from beginning of supported product scope. It holds a device identity, paired organization/user association, capability grants, local runtime inventory, local file handles and resource facts. It opens outbound authenticated sessions; revocation shuts down grants/sessions. It exposes no arbitrary inbound remote control. Tauri-based desktop UI is optional and not required. Exact Node language, signing, update channel, sandbox and OS permission APIs remain open and need per-OS spikes.
+Optional native Device Node targets Windows, macOS and Linux for local capabilities. It holds a device identity, paired organization/user association, capability grants, local runtime inventory, local file handles and resource facts. It opens outbound authenticated sessions; revocation shuts down grants/sessions. It exposes no arbitrary inbound remote control. It is not needed for ordinary browser access. Tauri-based desktop UI is not required. Exact Node language, signing, update channel, sandbox and OS permission APIs remain open and need per-OS spikes; compatibility is not verified.
 
 ## Central versus local persistence
 
@@ -22,6 +22,8 @@ CipherDB holds central identity/tenant/workspace/conversation/job/audit/metadata
 
 Validated configuration separates hosted operator secrets from browser and node data. Startup checks CipherDB catalog/format/recovery status, app schema migration, storage, node channel and runtime capabilities. CipherDB backup/restore and integrity diagnostics are product components. Signed, staged updates need rollback and schema compatibility. Health/metrics disclose missing services without customer content. Define quotas, noisy-neighbor controls, tenant deletion, key recovery, disaster recovery and migration before production release.
 
+The headless startup/readiness/shutdown, HTTPS boundary, one-owner lifecycle, backup boundary, and proposed `launchd`/`systemd` requirements are specified in `p1-1-2-central-host-and-db-owner.md`. No service unit, installer, reverse proxy, TLS automation, or service-manager integration is built or tested here.
+
 ## Compatibility gates
 
-Declare browser matrix and OS targets; test browser ↔ platform, platform ↔ CipherDB, node outbound channel and local Ollama independently and end-to-end on Windows/macOS/Linux. Test hosted and self-hosted install/upgrade. No OS/browser/engine/database compatibility claim is made yet. Version pinning waits for reproducible spikes.
+Declare supported browser versions separately from server OS and optional Device Node OS. Initial self-hosted server target is macOS ARM64; Linux is a server compatibility target; Windows is the present development/CI OS. Test browser ↔ platform from Windows/macOS/Linux clients, platform ↔ CipherDB on each claimed server OS, and optional node ↔ host per node OS independently and end-to-end. macOS/Linux headless operation and service managers are **NOT RUN**. Test hosted/self-hosted installs and upgrades before support claims.

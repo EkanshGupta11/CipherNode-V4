@@ -1,6 +1,6 @@
 # Module boundaries and interfaces
 
-All contracts below are proposed. CipherDB, platform and Device Node are not implemented. HTTP/event schemas and CipherDB public API must be versioned before code.
+All contracts below are proposed. CipherDB, platform and Device Node are not implemented. The central host is intended to run headlessly. HTTP/event schemas and the internal CipherDB client contract must be versioned before product code; see `cipherdb-client-boundary.md`.
 
 | Boundary | Owns | Contract | Prohibited coupling |
 |---|---|---|---|
@@ -13,7 +13,7 @@ All contracts below are proposed. CipherDB, platform and Device Node are not imp
 | Conversations | Tenant/workspace threads, messages, generation refs | CRUD/append/stream state; `MessageCommitted` | No provider SDK or direct CipherDB file access. |
 | Model/router | Runtime/provider configs, discovered model facts, node selection | discover/capabilities/generate/cancel | Never hardcode model IDs; route only to authorized, paired device. |
 | Orchestration/agents/modes | Plans, runs, typed role contracts, checkpoints, mode transitions | Versioned `AgentRequest`, result/failure/handoff, durable run events | Agent outputs are proposals, not authorization; no direct DB writes or unbrokered side effects. |
-| CipherDB | Typed catalog, transactions, journal, indexes, recovery, tenant enforcement | Typed bounded client API and diagnostics | No SQL/third-party database fallback; browser/node clients cannot connect directly. |
+| CipherDB | Typed catalog, transactions, journal, indexes, recovery, tenant enforcement | One owner instance in the central host; typed bounded server-only client and diagnostics | No SQL/third-party database fallback; one process owns its directory; browser/node clients cannot connect directly. |
 | Knowledge/files/memory | Tenant metadata, ingestion, source spans, chunks, index versions, memory | Scoped upload/file capabilities; retrieval with citations | No unscoped local paths; no implicit sync. Vector storage belongs in CipherDB roadmap. |
 | Execution/Desktop Pilot | Brokered jobs and platform-specific Device Node actions | Scoped capability, approval, limits, cancellation, artifacts | Never run untrusted code in central API; no arbitrary device shell. |
 | Studios/Academy | Media jobs/artifacts; lessons/exercises/progress | Typed jobs and tenant-scoped records | No fake outputs or hidden model downloads. |
@@ -27,7 +27,7 @@ Node opens outbound authenticated session and receives only messages addressed t
 
 ## CipherDB boundary
 
-See `cipherdb-specification.md`. Modules use typed repositories/transactions, not peer module writes or storage internals. Tenant context is mandatory and bound to the transaction/session. DB API has explicit conflict, durability and error semantics. Cross-module operations use one transaction only when boundary ownership permits; otherwise use idempotency and outbox/inbox patterns. No SQL compatibility is implied.
+See `cipherdb-specification.md` and `cipherdb-client-boundary.md`. Modules use typed repositories/transactions, not peer module writes or storage internals. Tenant context is minted by trusted server authorization and bound to the transaction/session. DB API has explicit conflict, deadline/cancellation, durability and error semantics. Cross-module operations use one transaction only when boundary ownership permits; otherwise use idempotency and outbox/inbox patterns. No SQL compatibility is implied. Browser and Device Node clients call only the central application API.
 
 ## Agent contracts
 
